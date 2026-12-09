@@ -20,6 +20,28 @@ jobs:
         run: |
           curl -L "https://github.com/modelcontextprotocol/registry/releases/latest/download/mcp-publisher_$(uname -s | tr '[:upper:]' '[:lower:]')_$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/').tar.gz" | tar xz mcp-publisher
 
+      # Wait for the PyPI release to propagate before registering.
+      # The PyPI publish workflow runs in parallel on the same tag push, and the
+      # MCP registry rejects the server (HTTP 400) until it can confirm the
+      # package version exists on PyPI (HTTP 404 while it is still propagating).
+      - name: Wait for PyPI package availability
+        run: |
+          VERSION="$(jq -r '.packages[0].version' server.json)"
+          PACKAGE="$(jq -r '.packages[0].identifier' server.json)"
+          echo "Waiting for ${PACKAGE}==${VERSION} to appear on PyPI..."
+          for attempt in $(seq 1 30); do
+            STATUS="$(curl -s -o /dev/null -w '%{http_code}' \
+              "https://pypi.org/pypi/${PACKAGE}/${VERSION}/json")"
+            if [ "$STATUS" = "200" ]; then
+              echo "Confirmed ${PACKAGE}==${VERSION} on PyPI (attempt ${attempt})."
+              exit 0
+            fi
+            echo "Attempt ${attempt}/30: HTTP ${STATUS}, not available yet. Retrying in 20s..."
+            sleep 20
+          done
+          echo "::error::Timed out after 10 minutes waiting for ${PACKAGE}==${VERSION} on PyPI."
+          exit 1
+
       # Authenticate to MCP Registry
       - name: Authenticate to MCP Registry
         run: ./mcp-publisher login github-oidc
