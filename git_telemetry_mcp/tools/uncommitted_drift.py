@@ -64,7 +64,8 @@ async def explain_uncommitted_drift(arguments: dict) -> str:
 
     # Categorize changes by directory
     dir_changes: dict[str, int] = {}
-    for f in files_changed:
+    # Sorted so the output does not depend on set iteration order.
+    for f in sorted(files_changed):
         d = f.rsplit("/", 1)[0] if "/" in f else "."
         dir_changes[d] = dir_changes.get(d, 0) + 1
 
