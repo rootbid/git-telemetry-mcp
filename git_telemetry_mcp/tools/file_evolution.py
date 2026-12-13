@@ -104,8 +104,18 @@ async def trace_file_evolution(arguments: dict) -> str:
         ),
         asyncio.gather(
             *(
+                # `git stash show` takes no pathspec; compare the stash commit
+                # with its base (first parent) restricted to the file instead.
                 bounded(
-                    "git", "-C", repo_path, "stash", "show", ref, "--", file_path
+                    "git",
+                    "-C",
+                    repo_path,
+                    "diff",
+                    "--name-only",
+                    f"{ref}^1",
+                    ref,
+                    "--",
+                    file_path,
                 )
                 for ref, _message in stashes
             )

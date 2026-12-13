@@ -386,3 +386,45 @@ async def test_history_rejections_do_not_reveal_file_existence(temp_git_repo, tm
         )
         errors.add(_data(result)["history_error"])
     assert errors == {"History path is not permitted"}
+
+
+# --- Concurrency bound -------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_concurrent_tool_executions_are_bounded(monkeypatch):
+    import asyncio
+
+    monkeypatch.setenv("GIT_TELEMETRY_MAX_CONCURRENT_REQUESTS", "2")
+    running = 0
+    peak = 0
+
+    async def slow_handler(arguments):
+        nonlocal running, peak
+        running += 1
+        peak = max(peak, running)
+        await asyncio.sleep(0.02)
+        running -= 1
+        return "{}"
+
+    monkeypatch.setitem(
+        server.TOOLS_REGISTRY,
+        "slow_test_tool",
+        {"handler": slow_handler, "definition": {"inputSchema": {"type": "object"}}},
+    )
+    results = await asyncio.gather(*(_call("slow_test_tool", {}) for _ in range(8)))
+    assert all(not result.get("isError") for result in results)
+    assert peak == 2
+
+
+def test_startup_warns_about_unauthenticated_and_destructive_modes(monkeypatch):
+    monkeypatch.delenv("GIT_TELEMETRY_AUTH_TOKEN", raising=False)
+    monkeypatch.delenv("GIT_TELEMETRY_ENABLE_DESTRUCTIVE", raising=False)
+    assert [w.split(" ")[0] for w in server._startup_warnings()] == [
+        "GIT_TELEMETRY_AUTH_TOKEN"
+    ]
+    monkeypatch.setenv("GIT_TELEMETRY_AUTH_TOKEN", "t")
+    monkeypatch.setenv("GIT_TELEMETRY_ENABLE_DESTRUCTIVE", "1")
+    assert [w.split(" ")[0] for w in server._startup_warnings()] == [
+        "GIT_TELEMETRY_ENABLE_DESTRUCTIVE"
+    ]

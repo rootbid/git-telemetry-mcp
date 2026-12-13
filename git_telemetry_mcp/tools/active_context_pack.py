@@ -16,7 +16,19 @@ async def get_active_context_pack(arguments: dict) -> str:
     upstream_cmd = ["git", "-C", repo_path, "log", "@{u}..HEAD", "--oneline"]
     # Merge/rebase state checks are independent too; run all seven at once.
     merge_head_cmd = ["git", "-C", repo_path, "rev-parse", "--verify", "MERGE_HEAD"]
-    rebase_cmd = ["git", "-C", repo_path, "rev-parse", "--git-path", "rebase-merge"]
+    # Absolute paths: relative --git-path output would otherwise be resolved
+    # against the server's working directory rather than the repository.
+    rebase_cmd = [
+        "git",
+        "-C",
+        repo_path,
+        "rev-parse",
+        "--path-format=absolute",
+        "--git-path",
+        "rebase-merge",
+        "--git-path",
+        "rebase-apply",
+    ]
 
     procs = await asyncio.gather(
         asyncio.create_subprocess_exec(
@@ -64,8 +76,11 @@ async def get_active_context_pack(arguments: dict) -> str:
             parts = line.split()
             modified_files.append(parts[-1])
 
-    rebase_path = rebase_out.decode().strip()
-    in_rebase = os.path.isdir(rebase_path) if rebase_path else False
+    in_rebase = any(
+        os.path.isdir(path)
+        for path in rebase_out.decode().strip().splitlines()
+        if path
+    )
 
     branch = branch_out.decode().strip()
     result = {

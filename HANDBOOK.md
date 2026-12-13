@@ -114,7 +114,12 @@ Git-derived text included in prompts is explicitly delimited as untrusted data s
 - **AWS Keys:** `AKIA...`, `ASIA...`, `aws_secret_access_key`
 - **GitHub Tokens:** `ghp_...`, `gho_...`, `github_pat_...`
 - **AI Service Keys:** OpenAI `sk-proj-...`, Anthropic `sk-ant-...`
-- **SaaS Tokens:** Slack `xoxb-...`, Stripe `sk_live_...`, JWTs
+- **SaaS Tokens:** Slack `xoxb-...`, Stripe `sk_live_...`, Google `AIza...`, GitLab, npm, PyPI, JWTs
+- **Token-only URLs:** `https://<token>@github.com/...`
+- **Credential headers:** `X-Api-Key: ...`, `X-Auth-Token: ...`
+- **Command-line credentials:** `--password ...`, `mysql -p...`, `sshpass -p ...`, `curl -u user:pass`
+- **Assignments:** `password = "quoted values, including spaces"`, `API_KEY=...`
+- **Truncated private keys:** a `BEGIN ... PRIVATE KEY` block with no END line is redacted to the end of the text
 
 ### Custom Secret Patterns
 You can supply additional custom regex patterns via the `GIT_TELEMETRY_EXCLUDE_PATTERNS` environment variable (comma or newline separated):
@@ -122,6 +127,22 @@ You can supply additional custom regex patterns via the `GIT_TELEMETRY_EXCLUDE_P
 ```bash
 export GIT_TELEMETRY_EXCLUDE_PATTERNS="COMPANY_TOKEN_[A-Z0-9]+,INTERNAL_KEY_.*"
 ```
+
+### Server Security Configuration
+
+| Variable | Default | Effect |
+|----------|---------|--------|
+| `GIT_TELEMETRY_AUTH_TOKEN` | unset | Require `Authorization: Bearer <token>`. When unset, only loopback clients with a loopback `Host` header are accepted, and the server logs a warning at startup. |
+| `GIT_TELEMETRY_ALLOWED_HOSTS` | unset | Extra comma-separated `Host` names accepted in unauthenticated mode (DNS-rebinding protection). |
+| `GIT_TELEMETRY_ALLOWED_ORIGINS` | unset | Comma-separated browser origins to accept; by default only localhost origins. |
+| `GIT_TELEMETRY_ALLOWED_ROOTS` | unset | Path-separated roots. The repository path, worktree top level, git directory, and common directory must all lie inside one. |
+| `GIT_TELEMETRY_ENABLE_DESTRUCTIVE` | unset | Set to `1` to allow `safe_git_reset` and forced `safe_git_checkout`. |
+| `GIT_TELEMETRY_MAX_CONCURRENT_REQUESTS` | `8` | Concurrent `tools/call`, `resources/read`, and `prompts/get` executions; excess requests wait. Bounds concurrent Git subprocesses. |
+| `GIT_TELEMETRY_MAX_REQUEST_BYTES` | `1000000` | Request body limit, enforced while streaming (including chunked bodies). |
+| `GIT_TELEMETRY_GIT_TIMEOUT_SECONDS` | `15` | Per-subprocess deadline. |
+| `GIT_TELEMETRY_MAX_OUTPUT_BYTES` | `1000000` | Per-stream subprocess output retained; the rest is discarded. |
+
+Repository-local Git configuration is treated as untrusted. Every Git invocation disables hooks, `core.fsmonitor`, external diff and textconv drivers, signature-verification programs, and the pager, and repository-defined clean/smudge/process filters are neutralized before commands that read the working tree. Refs and branch names supplied by callers must not start with `-`.
 
 ---
 
@@ -157,10 +178,12 @@ Each tool in `tools/list` contains explicit annotations indicating its operation
 
 ## 6. Interactive Confirmation Flow (`input_required`)
 
-Destructive operations (`safe_git_reset`, `safe_git_checkout`) implement a two-round-trip confirmation flow:
+Destructive operations (`safe_git_reset`, `safe_git_checkout` with `force: true`) are **disabled unless the server operator sets `GIT_TELEMETRY_ENABLE_DESTRUCTIVE=1`**. When disabled they return an error without running Git. When enabled they implement a two-round-trip confirmation flow:
 
 1. **Initial Call:** Tool previews affected files/commits, generates a random `confirmation_id`, and returns `resultType: "input_required"`.
-2. **User Confirmation:** Client sends a second call providing `confirmation_id`. The operation executes and returns the final `telemetry_payload`.
+2. **User Confirmation:** Client sends a second call providing `confirmation_id` and `confirm: true`. The operation executes and returns the final `telemetry_payload`.
+
+Tokens are single-use, expire after five minutes, and are bound to the operation, repository, target, and mode. Because the token is returned to the same caller that requested the preview, it confirms intent but does not prove a human approved the call; the server-side opt-in is the human control.
 
 ---
 
@@ -336,19 +359,19 @@ Safely resets workspace state with confirmation prompts for hard resets.
 - **Arguments:**
   | Argument | Type | Required | Description |
   |----------|------|----------|-------------|
-  | `target` | string | No | Target ref (default: `"HEAD"`) |
+  | `target` | string | No | Existing branch, tag, or commit (default: `"HEAD"`); values starting with `-` are rejected |
   | `mode` | string | No | Reset mode (`"--hard"`, `"--soft"`, `"--mixed"`) |
   | `repo_path` | string | No | Repository path |
   | `confirmation_id` | string | No | Confirmation token for second round-trip |
 
 #### `safe_git_checkout`
-Safely switches branches or checkouts commits, requiring explicit confirmation if `--force` is requested.
+Safely switches branches or checks out commits. Without `force`, Git refuses to overwrite local changes; `force: true` requires the operator opt-in and explicit confirmation.
 
 - **Annotations:** `readOnlyHint: false`, `destructiveHint: true`, `idempotentHint: false`
 - **Arguments:**
   | Argument | Type | Required | Description |
   |----------|------|----------|-------------|
-  | `target` | string | Yes | Target branch/commit |
+  | `target` | string | Yes | Existing branch, tag, or commit; pathspecs (such as `.`) and values starting with `-` are rejected |
   | `force` | boolean | No | Force checkout flag |
   | `repo_path` | string | No | Repository path |
   | `confirmation_id` | string | No | Confirmation token |
@@ -356,7 +379,7 @@ Safely switches branches or checkouts commits, requiring explicit confirmation i
 #### `stash_and_isolate`
 Stashes uncommitted changes (including untracked files) into a named isolation checkpoint before executing risky commands.
 
-- **Annotations:** `readOnlyHint: false`, `destructiveHint: false`, `idempotentHint: false`
+- **Annotations:** `readOnlyHint: false`, `destructiveHint: true`, `idempotentHint: false` (it removes changes from the working tree; they remain recoverable with `git stash pop`)
 - **Arguments:**
   | Argument | Type | Required | Description |
   |----------|------|----------|-------------|

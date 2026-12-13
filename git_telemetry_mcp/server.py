@@ -4,8 +4,10 @@ import asyncio
 import functools
 import hmac
 import json
+import logging
 import os
 import uuid
+import weakref
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
@@ -23,9 +25,12 @@ from git_telemetry_mcp.schema import serialize_telemetry_payload
 from git_telemetry_mcp.temporal import resolve_time_range
 from git_telemetry_mcp.tools import TOOLS_REGISTRY
 from git_telemetry_mcp.tools.active_context_pack import get_active_context_pack
+from git_telemetry_mcp.tools.safe_operations import destructive_operations_enabled
 from git_telemetry_mcp.tools.session_timeline import get_session_timeline
 from git_telemetry_mcp.tools.smart_commit import generate_smart_commit
 from git_telemetry_mcp.tools.working_dir_delta import working_dir_delta
+
+logger = logging.getLogger("git_telemetry_mcp")
 
 MCP_PROTOCOL_VERSION = "2026-07-28"
 SERVER_INFO = {"name": "git-telemetry-mcp", "version": "0.1.3"}
@@ -33,6 +38,9 @@ TOOLS_LIST_TTL_MS = 600_000
 RESOURCE_MAX_BYTES = 100_000
 DEFAULT_REQUEST_MAX_BYTES = 1_000_000
 MAX_SSE_SESSIONS = 128
+DEFAULT_MAX_CONCURRENT_REQUESTS = 8
+# Methods that run tools and therefore spawn Git subprocesses.
+_HEAVY_METHODS = frozenset({"tools/call", "resources/read", "prompts/get"})
 MAX_SSE_QUEUE_ITEMS = 128
 
 # Resources are intentionally stable URIs; clients may select a repository using
@@ -557,6 +565,43 @@ def _validate_rpc_body(body: Any) -> tuple[dict | None, dict | None]:
             return None, _jsonrpc_error(req_id, -32602, "Invalid tool arguments")
     return body, None
 
+# One semaphore per event loop: asyncio primitives bind to the loop that first
+# waits on them, and tests (or embedders) may run several loops in a process.
+_request_limits: weakref.WeakKeyDictionary[
+    asyncio.AbstractEventLoop, asyncio.Semaphore
+] = weakref.WeakKeyDictionary()
+
+
+def _max_concurrent_requests() -> int:
+    try:
+        return max(
+            1,
+            int(
+                os.getenv(
+                    "GIT_TELEMETRY_MAX_CONCURRENT_REQUESTS",
+                    DEFAULT_MAX_CONCURRENT_REQUESTS,
+                )
+            ),
+        )
+    except ValueError:
+        return DEFAULT_MAX_CONCURRENT_REQUESTS
+
+
+def _request_limit() -> asyncio.Semaphore:
+    """Bound concurrent tool executions, and so concurrent Git subprocesses.
+
+    The limit applies per request rather than per subprocess: tools start
+    several processes before reading any, so a per-process limit could
+    deadlock concurrent requests that each hold part of it.
+    """
+    loop = asyncio.get_running_loop()
+    limit = _request_limits.get(loop)
+    if limit is None:
+        limit = asyncio.Semaphore(_max_concurrent_requests())
+        _request_limits[loop] = limit
+    return limit
+
+
 async def _dispatch(body: dict) -> dict | None:
     is_notification = isinstance(body, dict) and "id" not in body
     validated_body, validation_error = _validate_rpc_body(body)
@@ -580,7 +625,11 @@ async def _dispatch(body: dict) -> dict | None:
             else _jsonrpc_error(req_id, -32601, f"Method not found: {method}")
         )
 
-    result = await handler(params)
+    if method in _HEAVY_METHODS:
+        async with _request_limit():
+            result = await handler(params)
+    else:
+        result = await handler(params)
     return None if is_notification else _jsonrpc_response(req_id, result)
 
 
@@ -807,7 +856,26 @@ app = Starlette(
 )
 
 
+def _startup_warnings() -> list[str]:
+    """Configuration that is safe only in specific deployments."""
+    warnings = []
+    if not os.getenv("GIT_TELEMETRY_AUTH_TOKEN"):
+        warnings.append(
+            "GIT_TELEMETRY_AUTH_TOKEN is unset: any local process, or anything that "
+            "forwards traffic to this port, can call every tool. Set a token before "
+            "exposing the port through a proxy or port forward."
+        )
+    if destructive_operations_enabled():
+        warnings.append(
+            "GIT_TELEMETRY_ENABLE_DESTRUCTIVE is set: callers can run git reset and "
+            "forced checkout after the confirmation round trip."
+        )
+    return warnings
+
+
 def main():
+    for warning in _startup_warnings():
+        logger.warning(warning)
     uvicorn.run(
         "git_telemetry_mcp.server:app",
         host="127.0.0.1",
