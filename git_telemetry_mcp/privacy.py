@@ -17,10 +17,26 @@ DEFAULT_SECRET_PATTERNS: list[str] = [
     r"-----BEGIN RSA PRIVATE KEY-----[\s\S]*?-----END RSA PRIVATE KEY-----",
     r"-----BEGIN OPENSSH PRIVATE KEY-----[\s\S]*?-----END OPENSSH PRIVATE KEY-----",
     r"-----BEGIN PGP PRIVATE KEY BLOCK-----[\s\S]*?-----END PGP PRIVATE KEY BLOCK-----",
+    # A private key whose END line is missing (e.g. output truncated mid-key):
+    # redact from BEGIN to the end of the text rather than leak the key body.
+    r"-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY(?: BLOCK)?-----[\s\S]*",
     # Authorization headers
     r"(?i)authorization\s*:\s*(?:Bearer|Basic|Digest|HOBA|Mutual|AWS4-HMAC-SHA256)\s+[A-Za-z0-9._\-~+/=]+",
-    # URLs with embedded credentials (e.g. https://user:pass@host)
-    r"(?i)[a-z0-9+\-.]+://[^:\s/]+:[^@\s/]+@[^\s/]+",
+    # URLs with embedded credentials (e.g. https://user:pass@host). The
+    # password may contain "/", so it runs to the last "@" before whitespace.
+    r"(?i)[a-z0-9+\-.]+://[^:\s/@]+:[^@\s]+@[^\s/]+",
+    # Token-only userinfo (e.g. https://<token>@github.com); the length floor
+    # keeps ordinary usernames such as git@ readable.
+    r"(?i)\bhttps?://[^\s/@:]{16,}@[^\s/]+",
+    # Credential-bearing HTTP headers such as X-Api-Key / X-Auth-Token.
+    r"(?i)(?<![\w-])x-[\w-]*?(?:api[_-]?key|token|secret|auth|signature|password)\s*:\s*\S+",
+    # Command-line credentials, common in shell history.
+    r"(?i)--(?:password|passwd|pass|token|secret|api[_-]?key|access[_-]?token|auth[_-]?token|client[_-]?secret)(?:=|\s+)\S+",
+    r"(?i)\b(?:mysql|mysqldump|mysqladmin|mariadb)\b[^\n|;&]*?\s-p(?=\S)\S+",
+    r"(?i)\bsshpass\s+-p\s*\S+",
+    r"(?:(?<=\s)-u|--user)(?:=|\s+)[^\s:]+:\S+",
+    # Google API keys
+    r"(?<![A-Za-z0-9_-])AIza[0-9A-Za-z_-]{35}(?![A-Za-z0-9_-])",
     # AWS access keys and secrets
     r"(?<![A-Z0-9])(?:AKIA|ASIA|ABIA|ACCA)[A-Z0-9]{16}(?![A-Z0-9])",
     r"(?i)(?:aws_secret_access_key|aws_access_key_id)\s*[:=]\s*['\"]?[A-Za-z0-9/+=]{16,64}['\"]?",
@@ -52,6 +68,8 @@ DEFAULT_SECRET_PATTERNS: list[str] = [
     r"(?<![A-Za-z0-9])azdpat_[A-Za-z0-9]{20,}(?![A-Za-z0-9])",
     r"(?<![A-Za-z0-9])(?:azdo|azure[_-]?devops)[_-]?(?:pat|token)[_-]?[A-Za-z0-9]{20,84}(?![A-Za-z0-9])",
     r"(?i)(?:account[_-]?key|shared[_-]?access[_-]?signature)\s*=\s*['\"]?[^;\s'\"]+['\"]?",
+    # Quoted credential values may contain spaces; redact the whole quoted value.
+    r"(?i)(?<![a-z0-9_-])['\"]?(?:api[_-]?key|apikey|(?:[a-z0-9]+[_-])*(?:token|tokens|secret|secrets|password|passwd|passphrase|credential|credentials|pat)|auth(?:entication)?[_-]?token|access[_-]?token|refresh[_-]?token|id[_-]?token|bearer[_-]?token|client[_-]?secret|private[_-]?key|encryption[_-]?key|signing[_-]?key|webhook[_-]?secret|azure[_-]?devops[_-]?(?:pat|token))['\"]?\s*[:=]\s*(?:\"[^\"\n]*\"|'[^'\n]*')",
     r"(?i)(?<![a-z0-9_-])['\"]?(?:api[_-]?key|apikey|(?:[a-z0-9]+[_-])*(?:token|tokens|secret|secrets|password|passwd|passphrase|credential|credentials|pat)|auth(?:entication)?[_-]?token|access[_-]?token|refresh[_-]?token|id[_-]?token|bearer[_-]?token|client[_-]?secret|private[_-]?key|encryption[_-]?key|signing[_-]?key|webhook[_-]?secret|azure[_-]?devops[_-]?(?:pat|token))['\"]?\s*[:=]\s*['\"]?[^\s'\",}{\]]+['\"]?",
     # TOKEN=secret is still a credential and must not leak.  Quotes around
     # JSON/YAML keys and values are consumed as part of the redacted span.
@@ -78,25 +96,85 @@ _PATTERN_CACHE_SIZE = 32
 @lru_cache(maxsize=_PATTERN_CACHE_SIZE)
 def _compile_patterns(raw_patterns: tuple[str, ...]) -> tuple[re.Pattern[str], ...]:
     """Compile a bounded pattern set, ignoring malformed user patterns."""
-    compiled: list[re.Pattern[str]] = []
+    # Configuration is user supplied.  One malformed custom pattern must not
+    # disable the serializer gate or crash a tool response.
+    return tuple(
+        compiled
+        for compiled in _compile_patterns_unfiltered(raw_patterns)
+        if compiled is not None
+    )
+
+
+def _scoped_pattern(raw_pattern: str) -> str:
+    """Rewrite a leading global ``(?flags)`` group as a scoped ``(?flags:...)``.
+
+    Python rejects global inline flags anywhere but the start of a pattern, so
+    they must be scoped before patterns can be joined into one alternation.
+    """
+    match = re.match(r"^\(\?([aiLmsux]+)\)", raw_pattern)
+    if match is None:
+        return f"(?:{raw_pattern})"
+    return f"(?{match.group(1)}:{raw_pattern[match.end():]})"
+
+
+@lru_cache(maxsize=_PATTERN_CACHE_SIZE)
+def _compile_gate(raw_patterns: tuple[str, ...]) -> re.Pattern[str] | None:
+    """Compile one alternation that matches wherever any single pattern matches.
+
+    Used only as a fast negative check: when the gate finds nothing, none of
+    the individual patterns can match either, so sequential substitution would
+    be a no-op. Any match falls back to the exact sequential substitution.
+    Returns ``None`` (no fast path) if the combined pattern cannot be built.
+    """
+    valid = [
+        raw_pattern
+        for raw_pattern, compiled in zip(
+            raw_patterns, _compile_patterns_unfiltered(raw_patterns), strict=True
+        )
+        if compiled is not None
+    ]
+    if not valid:
+        return None
+    try:
+        return re.compile("|".join(_scoped_pattern(raw) for raw in valid))
+    except (re.error, TypeError, ValueError, OverflowError, RecursionError):
+        return None
+
+
+@lru_cache(maxsize=_PATTERN_CACHE_SIZE)
+def _compile_patterns_unfiltered(
+    raw_patterns: tuple[str, ...],
+) -> tuple[re.Pattern[str] | None, ...]:
+    compiled: list[re.Pattern[str] | None] = []
     for raw_pattern in raw_patterns:
         try:
             compiled.append(re.compile(raw_pattern))
         except (re.error, TypeError, ValueError, OverflowError):
-            # Configuration is user supplied.  One malformed custom pattern
-            # must not disable the serializer gate or crash a tool response.
-            continue
+            compiled.append(None)
     return tuple(compiled)
 
 
 def _normalise_patterns(extra_patterns: list[str] | None) -> tuple[str, ...]:
+    env_patterns = os.getenv("GIT_TELEMETRY_EXCLUDE_PATTERNS", "")
+    extra_key = (
+        tuple(item for item in extra_patterns if isinstance(item, str))
+        if extra_patterns
+        else ()
+    )
+    return _normalise_patterns_cached(env_patterns, extra_key)
+
+
+@lru_cache(maxsize=_PATTERN_CACHE_SIZE)
+def _normalise_patterns_cached(
+    env_patterns: str, extra_patterns: tuple[str, ...]
+) -> tuple[str, ...]:
     raw_patterns = list(DEFAULT_SECRET_PATTERNS)
     seen = set(raw_patterns)
 
-    env_patterns = os.getenv("GIT_TELEMETRY_EXCLUDE_PATTERNS", "")
-    configured_patterns = re.split(r"[,\n]", env_patterns) if env_patterns else []
-    if extra_patterns:
-        configured_patterns.extend(extra_patterns)
+    configured_patterns: list[str] = (
+        re.split(r"[,\n]", env_patterns) if env_patterns else []
+    )
+    configured_patterns.extend(extra_patterns)
 
     for pattern in configured_patterns:
         if not isinstance(pattern, str):
@@ -130,6 +208,16 @@ def _apply_patterns(
     return scrubbed
 
 
+def _apply_raw_patterns(
+    text: str, raw_patterns: tuple[str, ...], replacement: str
+) -> str:
+    """Sequentially substitute, skipping the work when nothing can match."""
+    gate = _compile_gate(raw_patterns)
+    if gate is not None and gate.search(text) is None:
+        return text
+    return _apply_patterns(text, _compile_patterns(raw_patterns), replacement)
+
+
 @lru_cache(maxsize=1)
 def _compiled_pii_patterns() -> tuple[re.Pattern[str], ...]:
     return _compile_patterns(PII_PATTERNS)
@@ -144,14 +232,14 @@ def scrub_pii(text: str) -> str:
     """Opt-in redaction of common email, phone-number, and IPv4 PII."""
     if not isinstance(text, str) or not text:
         return text
-    return _apply_patterns(text, _compiled_pii_patterns(), REDACTED_PII)
+    return _apply_raw_patterns(text, PII_PATTERNS, REDACTED_PII)
 
 
 def scrub_paths(text: str) -> str:
     """Opt-in redaction of common Unix, home, and Windows filesystem paths."""
     if not isinstance(text, str) or not text:
         return text
-    return _apply_patterns(text, _compiled_path_patterns(), REDACTED_PATH)
+    return _apply_raw_patterns(text, PATH_PATTERNS, REDACTED_PATH)
 
 
 def scrub_text(
@@ -164,15 +252,31 @@ def scrub_text(
     """Redact secrets, with optional explicit PII and path scrubbing."""
     if not isinstance(text, str) or not text:
         return text
-
-    scrubbed = _apply_patterns(
-        text, get_compiled_patterns(extra_patterns), REDACTED_SECRET
+    return _scrub_resolved(
+        text, _normalise_patterns(extra_patterns), include_pii, include_paths
     )
+
+
+def _scrub_resolved(
+    text: str, secret_patterns: tuple[str, ...], include_pii: bool, include_paths: bool
+) -> str:
+    """Scrub one string with an already-resolved secret pattern set."""
+    if not text:
+        return text
+    scrubbed = _apply_raw_patterns(text, secret_patterns, REDACTED_SECRET)
     if include_pii:
-        scrubbed = _apply_patterns(scrubbed, _compiled_pii_patterns(), REDACTED_PII)
+        scrubbed = _apply_raw_patterns(scrubbed, PII_PATTERNS, REDACTED_PII)
     if include_paths:
-        scrubbed = _apply_patterns(scrubbed, _compiled_path_patterns(), REDACTED_PATH)
+        scrubbed = _apply_raw_patterns(scrubbed, PATH_PATTERNS, REDACTED_PATH)
     return scrubbed
+
+
+@lru_cache(maxsize=4096)
+def _scrub_key(
+    key: str, secret_patterns: tuple[str, ...], include_pii: bool, include_paths: bool
+) -> str:
+    """Memoized scrub for mapping keys, which repeat heavily across payloads."""
+    return _scrub_resolved(key, secret_patterns, include_pii, include_paths)
 
 
 _SENSITIVE_FIELD_NAMES = frozenset(
@@ -203,6 +307,7 @@ _SENSITIVE_FIELD_NAMES = frozenset(
 )
 
 
+@lru_cache(maxsize=4096)
 def _is_sensitive_field(name: str) -> bool:
     camel_case = re.sub(r"(?<=[a-z])(?=[A-Z])", "_", name)
     normalised = re.sub(r"[-. ]", "_", camel_case).lower()
@@ -243,60 +348,43 @@ def scrub_data(
     include_paths: bool = False,
 ) -> Any:
     """Recursively scrub strings and redact values of sensitive fields."""
+    # Resolve the configured pattern set once per call rather than per string.
+    return _scrub_data_resolved(
+        data, _normalise_patterns(extra_patterns), include_pii, include_paths
+    )
+
+
+def _scrub_data_resolved(
+    data: Any, secret_patterns: tuple[str, ...], include_pii: bool, include_paths: bool
+) -> Any:
     if isinstance(data, str):
-        return scrub_text(
-            data,
-            extra_patterns,
-            include_pii=include_pii,
-            include_paths=include_paths,
-        )
+        return _scrub_resolved(data, secret_patterns, include_pii, include_paths)
     if isinstance(data, dict):
         scrubbed_data = {}
         for key, value in data.items():
-            scrubbed_key = scrub_text(
-                str(key),
-                extra_patterns,
-                include_pii=include_pii,
-                include_paths=include_paths,
+            scrubbed_key = _scrub_key(
+                str(key), secret_patterns, include_pii, include_paths
             )
             if isinstance(key, str) and _is_sensitive_field(key) and value is not None:
                 scrubbed_data[scrubbed_key] = REDACTED_SECRET
             else:
-                scrubbed_data[scrubbed_key] = scrub_data(
-                    value,
-                    extra_patterns,
-                    include_pii=include_pii,
-                    include_paths=include_paths,
+                scrubbed_data[scrubbed_key] = _scrub_data_resolved(
+                    value, secret_patterns, include_pii, include_paths
                 )
         return scrubbed_data
     if isinstance(data, list):
         return [
-            scrub_data(
-                item,
-                extra_patterns,
-                include_pii=include_pii,
-                include_paths=include_paths,
-            )
+            _scrub_data_resolved(item, secret_patterns, include_pii, include_paths)
             for item in data
         ]
     if isinstance(data, tuple):
         return tuple(
-            scrub_data(
-                item,
-                extra_patterns,
-                include_pii=include_pii,
-                include_paths=include_paths,
-            )
+            _scrub_data_resolved(item, secret_patterns, include_pii, include_paths)
             for item in data
         )
     if isinstance(data, set):
         return {
-            scrub_data(
-                item,
-                extra_patterns,
-                include_pii=include_pii,
-                include_paths=include_paths,
-            )
+            _scrub_data_resolved(item, secret_patterns, include_pii, include_paths)
             for item in data
         }
     return data

@@ -119,3 +119,9 @@ def fake_shell_history(tmp_path: Path) -> Path:
     )
     history_file.write_text(content)
     return history_file
+
+
+@pytest.fixture
+def destructive_enabled(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Simulate an operator opting in to destructive tools for one test."""
+    monkeypatch.setenv("GIT_TELEMETRY_ENABLE_DESTRUCTIVE", "1")

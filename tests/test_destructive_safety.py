@@ -9,6 +9,10 @@ from git_telemetry_mcp.tools import TOOLS_REGISTRY, safe_operations
 from git_telemetry_mcp.tools.safe_operations import safe_git_reset
 from git_telemetry_mcp.tools.smart_commit import generate_smart_commit
 
+# These tests exercise the confirmation flow, which only runs once an operator
+# has opted in to destructive operations.
+pytestmark = pytest.mark.usefixtures("destructive_enabled")
+
 
 def _payload(text: str) -> dict:
     return json.loads(text)

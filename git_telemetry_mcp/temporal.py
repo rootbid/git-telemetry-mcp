@@ -321,6 +321,7 @@ class GitTemporalProvider:
                 self.repo_path,
                 "reflog",
                 "--all",
+                f"--max-count={_MAX_EVENTS}",
                 "--date=iso-strict",
                 "--format=%H%x00%gd%x00%gs%x00%cI",
             ),
@@ -328,6 +329,7 @@ class GitTemporalProvider:
                 self.repo_path,
                 "log",
                 "--all",
+                f"--max-count={_MAX_EVENTS}",
                 "--date=iso-strict",
                 "--format=%H%x00%ct%x00%cI%x00%an%x00%s",
             ),
@@ -335,12 +337,14 @@ class GitTemporalProvider:
                 self.repo_path,
                 "stash",
                 "list",
+                f"--max-count={_MAX_EVENTS}",
                 "--date=iso-strict",
                 "--format=%H%x00%ct%x00%cI%x00%gs",
             ),
             _run_git(
                 self.repo_path,
                 "for-each-ref",
+                f"--count={_MAX_EVENTS}",
                 "refs/heads",
                 "--format=%(refname:short)%00%(objectname)%00%(committerdate:iso-strict)",
             ),
@@ -530,16 +534,25 @@ async def resolve_time_bounds(
     until: str | None = None,
     repo_path: str = ".",
     now: datetime | None = None,
+    provider: GitTemporalProvider | None = None,
 ) -> dict[str, Any]:
-    """Resolve a lower/upper query bound without passing raw input to Git."""
-    resolved = await resolve_time_range(since, repo_path=repo_path, now=now)
+    """Resolve a lower/upper query bound without passing raw input to Git.
+
+    Pass the caller's ``provider`` to reuse its indexed chronology instead of
+    loading the repository history a second time.
+    """
+    resolved = await resolve_time_range(
+        since, repo_path=repo_path, now=now, provider=provider
+    )
     if until is None or str(until).strip().lower() == "now":
         return resolved
     upper = parse_iso_range(str(until).strip())
     if upper:
         resolved["until"] = upper[0] if upper[1] == "now" else upper[1]
         return resolved
-    upper_resolved = await resolve_time_range(str(until), repo_path=repo_path, now=now)
+    upper_resolved = await resolve_time_range(
+        str(until), repo_path=repo_path, now=now, provider=provider
+    )
     resolved["until"] = upper_resolved["since"]
     resolved["confidence"] = min(resolved["confidence"], upper_resolved["confidence"])
     return resolved

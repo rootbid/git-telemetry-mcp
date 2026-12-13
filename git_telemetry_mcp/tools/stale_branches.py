@@ -1,6 +1,7 @@
 """detect_stale_branches — find merged or inactive branches."""
 
 import asyncio
+import time
 
 from git_telemetry_mcp.schema import serialize_telemetry_payload
 
@@ -20,11 +21,6 @@ async def detect_stale_branches(arguments: dict) -> str:
         "HEAD",
         "--format=%(refname:short)|%(committerdate:iso)",
     ]
-    merged_proc = await asyncio.create_subprocess_exec(
-        *merged_cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
-    )
-    merged_out, _ = await merged_proc.communicate()
-
     # All branches with last commit date
     all_cmd = [
         "git",
@@ -35,30 +31,36 @@ async def detect_stale_branches(arguments: dict) -> str:
         "--format=%(refname:short)|%(committerdate:relative)|%(committerdate:unix)|%(upstream:track)",
         "refs/heads/",
     ]
-    all_proc = await asyncio.create_subprocess_exec(
-        *all_cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
-    )
-    all_out, _ = await all_proc.communicate()
+    remote_cmd = [
+        "git",
+        "-C",
+        repo_path,
+        "for-each-ref",
+        "--sort=-committerdate",
+        "--format=%(refname:short)|%(committerdate:relative)|%(committerdate:unix)",
+        "refs/remotes/",
+    ]
+    current_cmd = ["git", "-C", repo_path, "branch", "--show-current"]
+
+    async def run(command: list[str]) -> bytes:
+        proc = await asyncio.create_subprocess_exec(
+            *command, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
+        )
+        out, _ = await proc.communicate()
+        return out
+
+    # The ref queries are independent; run them concurrently.
+    commands = [merged_cmd, all_cmd, current_cmd]
+    if include_remote:
+        commands.append(remote_cmd)
+    outputs = await asyncio.gather(*(run(command) for command in commands))
+    merged_out, all_out, current_out = outputs[:3]
+    current_branch = current_out.decode().strip()
 
     # Remote branches if requested
     remote_stale = []
     if include_remote:
-        remote_cmd = [
-            "git",
-            "-C",
-            repo_path,
-            "for-each-ref",
-            "--sort=-committerdate",
-            "--format=%(refname:short)|%(committerdate:relative)|%(committerdate:unix)",
-            "refs/remotes/",
-        ]
-        remote_proc = await asyncio.create_subprocess_exec(
-            *remote_cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
-        )
-        remote_out, _ = await remote_proc.communicate()
-
-        import time
-
+        remote_out = outputs[3]
         cutoff = time.time() - (days_inactive * 86400)
         for line in remote_out.decode().strip().splitlines():
             if not line or "HEAD" in line:
@@ -79,13 +81,6 @@ async def detect_stale_branches(arguments: dict) -> str:
 
     # Parse merged
     merged_branches = []
-    current_cmd = ["git", "-C", repo_path, "branch", "--show-current"]
-    current_proc = await asyncio.create_subprocess_exec(
-        *current_cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
-    )
-    current_out, _ = await current_proc.communicate()
-    current_branch = current_out.decode().strip()
-
     for line in merged_out.decode().strip().splitlines():
         if not line:
             continue
@@ -101,7 +96,6 @@ async def detect_stale_branches(arguments: dict) -> str:
         )
 
     # Inactive local branches
-    import time
 
     cutoff = time.time() - (days_inactive * 86400)
     inactive = []

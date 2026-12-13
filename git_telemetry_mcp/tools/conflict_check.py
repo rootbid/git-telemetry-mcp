@@ -2,6 +2,7 @@
 
 import asyncio
 
+from git_telemetry_mcp.process import is_safe_git_argument
 from git_telemetry_mcp.schema import serialize_telemetry_payload
 
 
@@ -19,12 +20,24 @@ async def conflict_prelim_check(arguments: dict) -> str:
         out, _ = await proc.communicate()
         source_branch = out.decode().strip()
 
+    # Branch names reach Git argv; reject anything Git could parse as an option.
+    for label, value in (("source_branch", source_branch), ("target_branch", target_branch)):
+        if not is_safe_git_argument(value):
+            return serialize_telemetry_payload(
+                {
+                    "error": f"{label} must be a branch or commit and must not start with '-'",
+                },
+                repo_path=repo_path,
+                confidence_score=0.0,
+            )
+
     # Find merge base
     merge_base_cmd = [
         "git",
         "-C",
         repo_path,
         "merge-base",
+        "--end-of-options",
         source_branch,
         target_branch,
     ]
@@ -56,10 +69,56 @@ async def conflict_prelim_check(arguments: dict) -> str:
         source_branch,
         target_branch,
     ]
-    proc = await asyncio.create_subprocess_exec(
-        *merge_tree_cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
+    # Files that differ between branches
+    diff_files_cmd = [
+        "git",
+        "-C",
+        repo_path,
+        "diff",
+        "--name-only",
+        f"{target_branch}...{source_branch}",
+        "--",
+    ]
+    # Commits ahead/behind
+    ahead_cmd = [
+        "git",
+        "-C",
+        repo_path,
+        "rev-list",
+        "--count",
+        f"{target_branch}..{source_branch}",
+        "--",
+    ]
+    behind_cmd = [
+        "git",
+        "-C",
+        repo_path,
+        "rev-list",
+        "--count",
+        f"{source_branch}..{target_branch}",
+        "--",
+    ]
+
+    # These four reads are independent once the merge base is known.
+    tree_proc, diff_proc, ahead_proc, behind_proc = await asyncio.gather(
+        *(
+            asyncio.create_subprocess_exec(
+                *command,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            for command in (merge_tree_cmd, diff_files_cmd, ahead_cmd, behind_cmd)
+        )
     )
-    tree_out, _tree_err = await proc.communicate()
+    (tree_out, _), (diff_out, _), (ahead_out, _), (behind_out, _) = (
+        await asyncio.gather(
+            tree_proc.communicate(),
+            diff_proc.communicate(),
+            ahead_proc.communicate(),
+            behind_proc.communicate(),
+        )
+    )
+
     tree_text = tree_out.decode()
     conflict_markers = (
         "changed in both",
@@ -69,23 +128,9 @@ async def conflict_prelim_check(arguments: dict) -> str:
         "unmerged",
         "conflict",
     )
-    has_conflicts = proc.returncode != 0 or any(
+    has_conflicts = tree_proc.returncode != 0 or any(
         marker in tree_text.lower() for marker in conflict_markers
     )
-
-    # Get files that differ between branches
-    diff_files_cmd = [
-        "git",
-        "-C",
-        repo_path,
-        "diff",
-        "--name-only",
-        f"{target_branch}...{source_branch}",
-    ]
-    diff_proc = await asyncio.create_subprocess_exec(
-        *diff_files_cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
-    )
-    diff_out, _ = await diff_proc.communicate()
     changed_files = diff_out.decode().strip().splitlines()
 
     # Parse conflict info from merge-tree output without exposing duplicate paths.
@@ -100,35 +145,6 @@ async def conflict_prelim_check(arguments: dict) -> str:
                 if len(fields) >= 4:
                     conflicting_files.append(" ".join(fields[3:]))
         conflicting_files = list(dict.fromkeys(conflicting_files))
-
-    # Commits ahead/behind
-    ahead_cmd = [
-        "git",
-        "-C",
-        repo_path,
-        "rev-list",
-        "--count",
-        f"{target_branch}..{source_branch}",
-    ]
-    behind_cmd = [
-        "git",
-        "-C",
-        repo_path,
-        "rev-list",
-        "--count",
-        f"{source_branch}..{target_branch}",
-    ]
-
-    ahead_proc, behind_proc = await asyncio.gather(
-        asyncio.create_subprocess_exec(
-            *ahead_cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
-        ),
-        asyncio.create_subprocess_exec(
-            *behind_cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
-        ),
-    )
-    ahead_out, _ = await ahead_proc.communicate()
-    behind_out, _ = await behind_proc.communicate()
 
     try:
         ahead = int(ahead_out.decode().strip())

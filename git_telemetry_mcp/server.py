@@ -1,6 +1,7 @@
 """MCP Server — Stateless HTTP JSON-RPC + SSE transport."""
 
 import asyncio
+import functools
 import hmac
 import json
 import os
@@ -115,15 +116,27 @@ def _method_error(message: str) -> dict:
     return {"content": [{"type": "text", "text": message}], "isError": True}
 
 
+@functools.cache
+def _tool_validator(name: str) -> jsonschema.protocols.Validator | None:
+    """Check each tool's input schema once and reuse its compiled validator."""
+    schema = TOOLS_REGISTRY[name]["definition"]["inputSchema"]
+    validator_class = jsonschema.validators.validator_for(schema)
+    try:
+        validator_class.check_schema(schema)
+    except jsonschema.SchemaError:
+        return None
+    return validator_class(schema)
+
+
 def _validate_tool_arguments(name: str, arguments: dict) -> bool:
     """Validate caller arguments without exposing schema or value details."""
-    try:
-        jsonschema.validate(
-            arguments, TOOLS_REGISTRY[name]["definition"]["inputSchema"]
-        )
-    except (jsonschema.ValidationError, jsonschema.SchemaError, TypeError):
+    validator = _tool_validator(name)
+    if validator is None:
         return False
-    return True
+    try:
+        return bool(validator.is_valid(arguments))
+    except TypeError:
+        return False
 
 
 def _input_required_result(result: dict[str, Any]) -> dict[str, Any]:
@@ -176,7 +189,9 @@ def _bounded_resource_text(serialized: str, repo_path: str) -> str:
         )
 
     # Find the largest UTF-8-safe preview that still fits after serialization.
-    low, high = 0, len(preview)
+    # Every preview character serializes to at least one byte, so a preview
+    # longer than the byte budget can never fit; start the search there.
+    low, high = 0, min(len(preview), RESOURCE_MAX_BYTES)
     bounded = render(0)
     while low <= high:
         midpoint = (low + high) // 2
@@ -614,6 +629,32 @@ def _origin_allowed(request: Request) -> bool:
     }
 
 
+_LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
+
+
+def _host_allowed(request: Request) -> bool:
+    """Reject DNS-rebinding requests whose Host is not a loopback name.
+
+    A rebinding page reaches 127.0.0.1 under the attacker's hostname and sends
+    no Origin on same-origin GETs, so the Host header is the only signal.
+    """
+    host = request.headers.get("host")
+    if host is None:
+        return True
+    configured = {
+        item.strip().lower()
+        for item in os.getenv("GIT_TELEMETRY_ALLOWED_HOSTS", "").split(",")
+        if item.strip()
+    }
+    try:
+        hostname = urlsplit(f"//{host}").hostname
+    except ValueError:
+        return False
+    if hostname is None:
+        return False
+    return hostname in _LOOPBACK_HOSTS or hostname.lower() in configured
+
+
 def _request_boundary(request: Request, *, json_body: bool = False) -> Response | None:
     token = os.getenv("GIT_TELEMETRY_AUTH_TOKEN")
     if token:
@@ -625,10 +666,12 @@ def _request_boundary(request: Request, *, json_body: bool = False) -> Response 
             return _transport_error(401, "Unauthorized", authenticate=True)
     else:
         client_host = request.client.host if request.client else None
-        if client_host and client_host not in {"localhost", "127.0.0.1", "::1"}:
+        if client_host and client_host not in _LOOPBACK_HOSTS:
             return _transport_error(
                 403, "Localhost access required when GIT_TELEMETRY_AUTH_TOKEN is unset"
             )
+        if not _host_allowed(request):
+            return _transport_error(403, "Host not allowed")
     if not _origin_allowed(request):
         return _transport_error(403, "Origin not allowed")
     if json_body:
@@ -663,12 +706,17 @@ async def mcp_post(request: Request) -> Response:
         declared_length = 0
     if declared_length > maximum:
         return _transport_error(413, "Request body too large")
-    raw_body = await request.body()
-    if len(raw_body) > maximum:
-        return _transport_error(413, "Request body too large")
+    # Enforce the limit while streaming: a chunked body has no Content-Length,
+    # so buffering it first would let a client exhaust memory.
+    chunks = bytearray()
+    async for chunk in request.stream():
+        chunks += chunk
+        if len(chunks) > maximum:
+            return _transport_error(413, "Request body too large")
+    raw_body = bytes(chunks)
     try:
         body = json.loads(raw_body)
-    except (UnicodeDecodeError, json.JSONDecodeError, TypeError):
+    except (UnicodeDecodeError, json.JSONDecodeError, TypeError, RecursionError):
         return JSONResponse(
             _jsonrpc_error(None, -32700, "Parse error"), headers=_mcp_headers()
         )
@@ -676,7 +724,14 @@ async def mcp_post(request: Request) -> Response:
     session_id = request.headers.get("mcp-session-id") or request.query_params.get(
         "session_id"
     )
-    response = await _dispatch(body)
+    try:
+        response = await _dispatch(body)
+    except RecursionError:
+        # Pathologically nested params can exhaust validation/scrubbing depth.
+        request_id = body.get("id") if isinstance(body, dict) else None
+        if not isinstance(request_id, (str, int, float)) or isinstance(request_id, bool):
+            request_id = None
+        response = _jsonrpc_error(request_id, -32603, "Internal error")
     if session_id and session_id in _sse_sessions:
         if response is not None:
             queue = _sse_sessions[session_id]
@@ -689,11 +744,15 @@ async def mcp_post(request: Request) -> Response:
 
     resp_headers = _mcp_headers()
     if isinstance(body, dict):
-        resp_headers["Mcp-Method"] = body.get("method", "")
-        if body.get("method") == "tools/call":
+        # Echo only server-known names: caller text in a header can contain
+        # CR/LF or non-Latin-1 characters that break the response.
+        method = body.get("method")
+        if method in METHOD_HANDLERS or method == "notifications/initialized":
+            resp_headers["Mcp-Method"] = method
+        if method == "tools/call":
             params = body.get("params") or {}
-            if isinstance(params, dict):
-                resp_headers["Mcp-Name"] = params.get("name", "")
+            if isinstance(params, dict) and params.get("name") in TOOLS_REGISTRY:
+                resp_headers["Mcp-Name"] = params["name"]
         if body.get("method") == "initialize":
             resp_headers["Mcp-Session-Id"] = str(uuid.uuid4())
     return JSONResponse(response, headers=resp_headers)
@@ -704,19 +763,15 @@ async def mcp_sse(request: Request) -> Response:
     boundary_error = _request_boundary(request)
     if boundary_error:
         return boundary_error
-    session_id = (
-        request.headers.get("mcp-session-id")
-        or request.query_params.get("session_id")
-        or str(uuid.uuid4())
-    )
-    if len(session_id) > 256:
-        return _transport_error(400, "Invalid session id")
-    queue = _sse_sessions.get(session_id)
-    if queue is None:
-        if len(_sse_sessions) >= MAX_SSE_SESSIONS:
-            return _transport_error(429, "Too many SSE sessions")
-        queue = asyncio.Queue(maxsize=MAX_SSE_QUEUE_ITEMS)
-        _sse_sessions[session_id] = queue
+    # Session ids are always generated here. Accepting a client-chosen id
+    # would let another client attach to, or tear down, an existing stream.
+    if len(_sse_sessions) >= MAX_SSE_SESSIONS:
+        return _transport_error(429, "Too many SSE sessions")
+    session_id = str(uuid.uuid4())
+    while session_id in _sse_sessions:
+        session_id = str(uuid.uuid4())
+    queue: asyncio.Queue = asyncio.Queue(maxsize=MAX_SSE_QUEUE_ITEMS)
+    _sse_sessions[session_id] = queue
 
     async def event_generator():
         yield {"event": "endpoint", "data": f"/mcp?session_id={session_id}"}

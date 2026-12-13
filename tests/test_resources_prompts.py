@@ -264,7 +264,9 @@ async def test_prompt_git_data_cannot_break_delimiter(temp_git_repo, monkeypatch
     assert r"\u003c\u003c\u003c" in text
 
 @pytest.mark.asyncio
-async def test_input_required_has_scrubbed_structured_result(temp_git_repo):
+async def test_input_required_has_scrubbed_structured_result(
+    temp_git_repo, destructive_enabled
+):
     from git_telemetry_mcp.server import _handle_tools_call
 
     result = await _handle_tools_call(
