@@ -37,17 +37,16 @@ def _normalized_event_date(value: str) -> str:
     return parsed.isoformat() if parsed is not None else value
 
 
-def _in_iso_window(value: str, since: str, until: str) -> bool:
+def _window_bound(bound: str) -> datetime | None:
+    return datetime.now(UTC) if bound == "now" else _parse_event_datetime(bound)
+
+
+def _in_parsed_window(
+    value: str, lower: datetime | None, upper: datetime | None
+) -> bool:
     event_dt = _parse_event_datetime(value)
     if event_dt is None:
         return False
-    bounds: list[datetime | None] = []
-    for bound in (since, until):
-        if bound == "now":
-            bounds.append(datetime.now(UTC))
-        else:
-            bounds.append(_parse_event_datetime(bound))
-    lower, upper = bounds
     if lower is not None and event_dt < lower:
         return False
     return not (upper is not None and event_dt > upper)
@@ -58,16 +57,18 @@ async def get_session_timeline(arguments: dict) -> str:
     until_input = arguments.get("until")
     repo_path = arguments.get("repo_path", ".")
     requested_session = arguments.get("session")
+    provider = GitTemporalProvider(repo_path)
     resolved = await resolve_time_bounds(
-        since_input, until_input, repo_path=repo_path
+        since_input, until_input, repo_path=repo_path, provider=provider
     )
     since = resolved["since"]
     until = resolved["until"]
-    provider = GitTemporalProvider(repo_path)
     indexed_events = await provider.events()
     events: list[dict[str, Any]] = []
+    # Parse the window once rather than once per event.
+    lower, upper = _window_bound(since), _window_bound(until)
     for source_event in indexed_events:
-        if not _in_iso_window(source_event["timestamp"], since, until):
+        if not _in_parsed_window(source_event["timestamp"], lower, upper):
             continue
         event: dict[str, Any] = {
             key: source_event[key]

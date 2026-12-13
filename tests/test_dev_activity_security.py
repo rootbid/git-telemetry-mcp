@@ -60,7 +60,8 @@ async def test_history_path_must_be_regular_file_under_allowed_root(
 
     data = payload["data"]
     assert data["shell_commands"] == []
-    assert data["history_error"] == "History path is not a regular file"
+    # Rejections share one message so the tool cannot probe file types.
+    assert data["history_error"] == "History path is not permitted"
 
 
 @pytest.mark.asyncio

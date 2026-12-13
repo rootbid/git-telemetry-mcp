@@ -71,24 +71,29 @@ def _home_history_files() -> set[Path]:
     return detected
 
 
+_HISTORY_REJECTED = "History path is not permitted"
+
+
 def _validate_history_path(raw_path: str | None) -> tuple[Path | None, str | None]:
-    """Resolve a history path only when it is a regular file in an allowed area."""
+    """Resolve a history path only when it is a regular file in an allowed area.
+
+    Every rejection returns the same message so callers cannot use this tool
+    to probe whether arbitrary paths exist or what kind of file they are.
+    """
     if not isinstance(raw_path, str) or not raw_path.strip():
-        return None, "History path is invalid"
+        return None, _HISTORY_REJECTED
     try:
         path = Path(raw_path).expanduser().resolve(strict=True)
-    except FileNotFoundError:
-        return None, "History file is unavailable"
     except (OSError, RuntimeError, TypeError, ValueError):
-        return None, "History path is invalid"
+        return None, _HISTORY_REJECTED
 
     if not path.is_file():
-        return None, "History path is not a regular file"
+        return None, _HISTORY_REJECTED
     if any(_path_is_under(path, root) for root in _configured_history_roots()):
         return path, None
     if path in _home_history_files():
         return path, None
-    return None, "History path is not permitted"
+    return None, _HISTORY_REJECTED
 
 
 def _history_candidates() -> list[str]:

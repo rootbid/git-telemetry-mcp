@@ -7,6 +7,7 @@ import time
 from typing import Any
 
 from git_telemetry_mcp.privacy import scrub_data
+from git_telemetry_mcp.process import is_safe_git_argument, verify_commit
 from git_telemetry_mcp.schema import serialize_telemetry_payload
 
 # Confirmation tokens are one-shot, short-lived, and bounded to avoid unbounded
@@ -15,6 +16,31 @@ _CONFIRMATION_TTL_SECONDS = 300.0
 _MAX_PENDING_CONFIRMATIONS = 128
 _pending_confirmations: dict[str, dict[str, Any]] = {}
 _RESET_MODES = frozenset({"--hard", "--soft", "--mixed"})
+# The confirmation token is returned to the same caller that requested the
+# preview, so on its own it cannot stop a prompt-injected agent. Operations that
+# can discard work therefore also require an explicit operator opt-in on the
+# server process, which a remote caller cannot set.
+DESTRUCTIVE_OPT_IN_ENV = "GIT_TELEMETRY_ENABLE_DESTRUCTIVE"
+_DESTRUCTIVE_DISABLED_MESSAGE = (
+    "Destructive operations are disabled on this server. An operator can enable "
+    f"them by setting {DESTRUCTIVE_OPT_IN_ENV}=1 in the server environment."
+)
+
+
+def destructive_operations_enabled() -> bool:
+    return os.getenv(DESTRUCTIVE_OPT_IN_ENV, "").strip().lower() in {"1", "true", "yes"}
+
+
+async def _invalid_target_error(repo_string: str, target: str) -> str | None:
+    """Reject option-shaped or non-commit targets before any Git command runs."""
+    if not is_safe_git_argument(target):
+        return _error(
+            "target must be a branch, tag, or commit and must not start with '-'",
+            repo_path=repo_string,
+        )
+    if not await verify_commit(repo_string, target):
+        return _error("target does not name an existing commit", repo_path=repo_string)
+    return None
 
 
 def _prune_confirmations(now: float | None = None) -> None:
@@ -130,6 +156,9 @@ async def safe_git_reset(arguments: dict) -> str | dict:
             repo_path=os.fspath(repo_path),
         )
 
+    if not destructive_operations_enabled():
+        return _error(_DESTRUCTIVE_DISABLED_MESSAGE, repo_path=os.fspath(repo_path))
+
     if has_confirmation_id:
         if not isinstance(confirmation_id, str) or not confirmation_id:
             return _error(
@@ -138,16 +167,20 @@ async def safe_git_reset(arguments: dict) -> str | dict:
             )
         return await _execute_confirmed(confirmation_id, "safe_git_reset", arguments)
 
-    # Preview what will be lost.
     repo_string = os.fspath(repo_path)
-    preview_cmd = ["git", "-C", repo_string, "diff", "--stat", target]
+    target_error = await _invalid_target_error(repo_string, target)
+    if target_error:
+        return target_error
+
+    # Preview what will be lost. The trailing "--" ends revision parsing.
+    preview_cmd = ["git", "-C", repo_string, "diff", "--stat", target, "--"]
     proc = await asyncio.create_subprocess_exec(
         *preview_cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
     )
     preview_out, _ = await proc.communicate()
 
     # Count commits that will be discarded.
-    log_cmd = ["git", "-C", repo_string, "log", "--oneline", f"{target}..HEAD"]
+    log_cmd = ["git", "-C", repo_string, "log", "--oneline", f"{target}..HEAD", "--"]
     log_proc = await asyncio.create_subprocess_exec(
         *log_cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
     )
@@ -159,7 +192,7 @@ async def safe_git_reset(arguments: dict) -> str | dict:
         repo_path=repo_string,
         target=target,
         state={"mode": mode},
-        command=["git", "-C", repo_string, "reset", mode, target],
+        command=["git", "-C", repo_string, "reset", mode, target, "--"],
         description=f"git reset {mode} {target}",
     )
 
@@ -188,15 +221,23 @@ async def safe_git_checkout(arguments: dict) -> str | dict:
         return _error("force must be a boolean", repo_path=repo_string)
 
     if has_confirmation_id:
+        if not destructive_operations_enabled():
+            return _error(_DESTRUCTIVE_DISABLED_MESSAGE, repo_path=repo_string)
         if not isinstance(confirmation_id, str) or not confirmation_id:
             return _error(
                 "confirmation_id must be a non-empty string", repo_path=repo_string
             )
         return await _execute_confirmed(confirmation_id, "safe_git_checkout", arguments)
 
+    target_error = await _invalid_target_error(repo_string, target)
+    if target_error:
+        return target_error
+
     if not force:
-        # Non-destructive checkout, just do it.
-        cmd = ["git", "-C", repo_string, "checkout", target]
+        # Without --force Git refuses to overwrite local changes. The verified
+        # target and trailing "--" ensure it is a commit, never a pathspec
+        # (such as ".") or an option (such as "-f").
+        cmd = ["git", "-C", repo_string, "checkout", target, "--"]
         proc = await asyncio.create_subprocess_exec(
             *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
         )
@@ -211,6 +252,9 @@ async def safe_git_checkout(arguments: dict) -> str | dict:
             repo_path=repo_string,
         )
 
+    if not destructive_operations_enabled():
+        return _error(_DESTRUCTIVE_DISABLED_MESSAGE, repo_path=repo_string)
+
     # Force checkout — preview what will be lost.
     status_cmd = ["git", "-C", repo_string, "status", "--porcelain"]
     proc = await asyncio.create_subprocess_exec(
@@ -224,7 +268,7 @@ async def safe_git_checkout(arguments: dict) -> str | dict:
         repo_path=repo_string,
         target=target,
         state={"force": True},
-        command=["git", "-C", repo_string, "checkout", "--force", target],
+        command=["git", "-C", repo_string, "checkout", "--force", target, "--"],
         description=f"git checkout --force {target}",
     )
 

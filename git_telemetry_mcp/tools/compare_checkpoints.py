@@ -1,12 +1,25 @@
 import asyncio
 
+from git_telemetry_mcp.process import is_safe_git_argument
 from git_telemetry_mcp.schema import serialize_telemetry_payload
 
 
 async def _resolve_time_to_commit(repo_path: str, time_ref: str) -> str:
     """Resolves a time reference (e.g., '1.hour.ago', 'SHA', 'branch_name') to a commit SHA."""
+    if not is_safe_git_argument(time_ref):
+        raise ValueError("Checkpoint references must not start with '-'.")
     # First, try to interpret as a direct commit SHA or branch name
-    cmd = ["git", "-C", repo_path, "rev-parse", "--short", time_ref]
+    cmd = [
+        "git",
+        "-C",
+        repo_path,
+        "rev-parse",
+        "--short",
+        "--verify",
+        "--quiet",
+        "--end-of-options",
+        f"{time_ref}^{{commit}}",
+    ]
     proc = await asyncio.create_subprocess_exec(
         *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
     )
@@ -15,7 +28,7 @@ async def _resolve_time_to_commit(repo_path: str, time_ref: str) -> str:
         return stdout.decode().strip()
 
     # If not a direct ref, try as a time string
-    cmd = ["git", "-C", repo_path, "rev-list", "-1", "--before", time_ref, "HEAD"]
+    cmd = ["git", "-C", repo_path, "rev-list", "-1", f"--before={time_ref}", "HEAD", "--"]
     proc = await asyncio.create_subprocess_exec(
         *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
     )
@@ -32,22 +45,36 @@ async def compare_workspace_checkpoints(arguments: dict) -> str:
     ref2 = arguments["ref2"]
     include_diff_content = arguments.get("include_diff_content", False)
 
-    try:
-        commit1_sha = await _resolve_time_to_commit(repo_path, ref1)
-        commit2_sha = await _resolve_time_to_commit(repo_path, ref2)
-        head_sha_cmd = ["git", "-C", repo_path, "rev-parse", "--short", "HEAD"]
+    async def head() -> str:
         head_proc = await asyncio.create_subprocess_exec(
-            *head_sha_cmd,
+            "git",
+            "-C",
+            repo_path,
+            "rev-parse",
+            "--short",
+            "HEAD",
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         )
         head_sha_out, _ = await head_proc.communicate()
-        head_sha = head_sha_out.decode().strip()
+        return head_sha_out.decode().strip()
 
-    except ValueError as e:
-        return serialize_telemetry_payload(
-            {"error": str(e)}, repo_path=repo_path, confidence_score=0.0
-        )
+    # Resolve both checkpoints and HEAD concurrently; report the first failure
+    # in argument order so errors stay deterministic.
+    resolved = await asyncio.gather(
+        _resolve_time_to_commit(repo_path, ref1),
+        _resolve_time_to_commit(repo_path, ref2),
+        head(),
+        return_exceptions=True,
+    )
+    for outcome in resolved:
+        if isinstance(outcome, ValueError):
+            return serialize_telemetry_payload(
+                {"error": str(outcome)}, repo_path=repo_path, confidence_score=0.0
+            )
+        if isinstance(outcome, BaseException):
+            raise outcome
+    commit1_sha, commit2_sha, head_sha = (str(outcome) for outcome in resolved)
 
     # Get a common ancestor for more meaningful diffs
     merge_base_cmd = ["git", "-C", repo_path, "merge-base", commit1_sha, commit2_sha]

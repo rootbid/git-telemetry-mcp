@@ -4,13 +4,30 @@ import asyncio
 
 from git_telemetry_mcp.schema import serialize_telemetry_payload
 
+# Upper bound on concurrently running per-commit/per-stash git processes.
+_MAX_CONCURRENT_GIT = 8
+_MAX_COMMITS = 200
+
+
+async def _git_output(*command: str) -> bytes:
+    proc = await asyncio.create_subprocess_exec(
+        *command, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
+    )
+    out, _ = await proc.communicate()
+    return out
+
 
 async def trace_file_evolution(arguments: dict) -> str:
     file_path = arguments["file_path"]
     repo_path = arguments.get("repo_path", ".")
     max_commits = arguments.get("max_commits", 10)
+    # Bound the per-commit fan-out and keep "-N" a valid count option.
+    if not isinstance(max_commits, int) or isinstance(max_commits, bool):
+        max_commits = 10
+    max_commits = max(1, min(max_commits, _MAX_COMMITS))
 
-    # Get recent commits touching this file
+    # Recent commits touching this file, the stash list, and the blame summary
+    # are independent reads, so run them concurrently.
     log_cmd = [
         "git",
         "-C",
@@ -22,10 +39,19 @@ async def trace_file_evolution(arguments: dict) -> str:
         "--",
         file_path,
     ]
-    log_proc = await asyncio.create_subprocess_exec(
-        *log_cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
+    stash_list_cmd = ["git", "-C", repo_path, "stash", "list", "--format=%gd|%s"]
+    blame_cmd = [
+        "git",
+        "-C",
+        repo_path,
+        "blame",
+        "--line-porcelain",
+        "--",
+        file_path,
+    ]
+    log_out, stash_out, blame_out = await asyncio.gather(
+        _git_output(*log_cmd), _git_output(*stash_list_cmd), _git_output(*blame_cmd)
     )
-    log_out, _ = await log_proc.communicate()
 
     commits = []
     for line in log_out.decode().strip().splitlines():
@@ -42,79 +68,63 @@ async def trace_file_evolution(arguments: dict) -> str:
                 }
             )
 
-    # Get diffs for each commit pair
-    evolutions = []
-    for i, commit in enumerate(commits):
-        diff_cmd = [
-            "git",
-            "-C",
-            repo_path,
-            "show",
-            "--format=",
-            "--stat",
-            "--no-color",
-            commit["sha"],
-            "--",
-            file_path,
-        ]
-        diff_proc = await asyncio.create_subprocess_exec(
-            *diff_cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
-        )
-        diff_out, _ = await diff_proc.communicate()
-
-        evolutions.append(
-            {
-                **commit,
-                "sha": commit["sha"][:8],
-                "diff_stat": diff_out.decode().strip(),
-            }
-        )
-
-    # Check if file exists in stashes
-    stash_hits = []
-    stash_list_cmd = ["git", "-C", repo_path, "stash", "list", "--format=%gd|%s"]
-    stash_proc = await asyncio.create_subprocess_exec(
-        *stash_list_cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
-    )
-    stash_out, _ = await stash_proc.communicate()
-
+    stashes = []
     for line in stash_out.decode().strip().splitlines()[:5]:
         if not line:
             continue
         parts = line.split("|", 1)
         if len(parts) == 2:
-            check_cmd = [
-                "git",
-                "-C",
-                repo_path,
-                "stash",
-                "show",
-                parts[0],
-                "--",
-                file_path,
-            ]
-            check_proc = await asyncio.create_subprocess_exec(
-                *check_cmd,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-            )
-            check_out, _ = await check_proc.communicate()
-            if check_out.decode().strip():
-                stash_hits.append({"ref": parts[0], "message": parts[1]})
+            stashes.append(parts)
 
-    # Blame summary (top contributors to current state)
-    blame_cmd = [
-        "git",
-        "-C",
-        repo_path,
-        "blame",
-        "--line-porcelain",
-        file_path,
-    ]
-    blame_proc = await asyncio.create_subprocess_exec(
-        *blame_cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
+    # Per-commit diff stats and per-stash checks are independent; run them
+    # concurrently with a bound so a large max_commits cannot fork-bomb.
+    limit = asyncio.Semaphore(_MAX_CONCURRENT_GIT)
+
+    async def bounded(*command: str) -> bytes:
+        async with limit:
+            return await _git_output(*command)
+
+    diff_outputs, stash_outputs = await asyncio.gather(
+        asyncio.gather(
+            *(
+                bounded(
+                    "git",
+                    "-C",
+                    repo_path,
+                    "show",
+                    "--format=",
+                    "--stat",
+                    "--no-color",
+                    commit["sha"],
+                    "--",
+                    file_path,
+                )
+                for commit in commits
+            )
+        ),
+        asyncio.gather(
+            *(
+                bounded(
+                    "git", "-C", repo_path, "stash", "show", ref, "--", file_path
+                )
+                for ref, _message in stashes
+            )
+        ),
     )
-    blame_out, _ = await blame_proc.communicate()
+
+    evolutions = [
+        {
+            **commit,
+            "sha": commit["sha"][:8],
+            "diff_stat": diff_out.decode().strip(),
+        }
+        for commit, diff_out in zip(commits, diff_outputs, strict=True)
+    ]
+    stash_hits = [
+        {"ref": ref, "message": message}
+        for (ref, message), check_out in zip(stashes, stash_outputs, strict=True)
+        if check_out.decode().strip()
+    ]
 
     author_lines: dict[str, int] = {}
     for line in blame_out.decode().splitlines():

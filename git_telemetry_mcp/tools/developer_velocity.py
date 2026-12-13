@@ -28,7 +28,7 @@ async def get_developer_velocity(arguments: dict) -> str:
         "--format=%H|%ci|%s",
     ]
     if author:
-        log_args.extend(["--author", author])
+        log_args.append(f"--author={author}")
 
     # Shortstat per commit for churn
     numstat_args = [
@@ -42,7 +42,7 @@ async def get_developer_velocity(arguments: dict) -> str:
         "--format=COMMIT|%H",
     ]
     if author:
-        numstat_args.extend(["--author", author])
+        numstat_args.append(f"--author={author}")
 
     log_proc, numstat_proc = await asyncio.gather(
         asyncio.create_subprocess_exec(

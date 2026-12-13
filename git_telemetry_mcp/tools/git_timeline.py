@@ -69,14 +69,14 @@ async def git_timeline(arguments: dict) -> str:
     since_input = arguments["since"]
     until_input = arguments.get("until")
     repo_path = arguments.get("repo_path", ".")
+    provider = GitTemporalProvider(repo_path)
     resolved = await resolve_time_bounds(
-        since_input, until_input, repo_path=repo_path
+        since_input, until_input, repo_path=repo_path, provider=provider
     )
     since = resolved["since"]
     until = resolved["until"]
     since_dt = datetime.fromisoformat(since)
     until_dt = datetime.fromisoformat(until)
-    provider = GitTemporalProvider(repo_path)
     indexed_events = await provider.events()
 
     def in_window(event: dict) -> bool:
