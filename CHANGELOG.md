@@ -7,6 +7,28 @@ identifier so the history remains auditable against Git.
 
 No changes yet.
 
+## [0.2.1] — 2026-12-14
+
+Fixes the MCP Registry publish, which failed for v0.2.0 on PyPI ownership
+validation. The PyPI package is unchanged apart from the README line and
+version.
+
+### Fixes
+
+- Added the `mcp-name: io.github.rootbid/git-telemetry-mcp` line to the README.
+  The registry verifies package ownership with this line in the README that
+  PyPI publishes. v0.2.0 on PyPI lacks it, so the registry rejects that
+  version; v0.2.1 is the first release it can be registered for.
+
+### Release process
+
+- The publish-mcp workflow checks that the version agrees across
+  `pyproject.toml`, `server.json` and `server.py`, and that the README has the
+  ownership line, before publishing. A test enforces the same rules in pull
+  request CI.
+- It waits for the version to appear on PyPI before registering it, which
+  removes the race behind the earlier 404 failures.
+
 ## [0.2.0] — 2026-12-14
 
 Security hardening and performance release. **Behavior changes:** see
@@ -163,9 +185,11 @@ These commits are included in the v0.1.3 release.
 - `v0.1.1` → `010b5ac`
 - `v0.1.2` → `04b9704`
 - `v0.1.3` → `b1fd137`
-- `v0.2.0` → release commit created from this tree
+- `v0.2.0` → `307825d`
+- `v0.2.1` → release commit created from this tree
 
-[Unreleased]: https://github.com/rootbid/git-telemetry-mcp/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/rootbid/git-telemetry-mcp/compare/v0.2.1...HEAD
+[0.2.1]: https://github.com/rootbid/git-telemetry-mcp/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/rootbid/git-telemetry-mcp/compare/v0.1.3...v0.2.0
 [0.1.3]: https://github.com/rootbid/git-telemetry-mcp/compare/v0.1.2...v0.1.3
 [0.1.2]: https://github.com/rootbid/git-telemetry-mcp/compare/v0.1.1...v0.1.2
