@@ -33,7 +33,7 @@ from git_telemetry_mcp.tools.working_dir_delta import working_dir_delta
 logger = logging.getLogger("git_telemetry_mcp")
 
 MCP_PROTOCOL_VERSION = "2026-07-28"
-SERVER_INFO = {"name": "git-telemetry-mcp", "version": "0.1.3"}
+SERVER_INFO = {"name": "git-telemetry-mcp", "version": "0.2.0"}
 TOOLS_LIST_TTL_MS = 600_000
 RESOURCE_MAX_BYTES = 100_000
 DEFAULT_REQUEST_MAX_BYTES = 1_000_000
