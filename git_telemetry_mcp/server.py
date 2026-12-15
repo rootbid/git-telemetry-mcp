@@ -6,6 +6,7 @@ import hmac
 import json
 import logging
 import os
+import re
 import uuid
 import weakref
 from typing import Any
@@ -158,15 +159,58 @@ def _tool_validator(name: str) -> jsonschema.protocols.Validator | None:
     return validator_class(schema)
 
 
-def _validate_tool_arguments(name: str, arguments: dict) -> bool:
-    """Validate caller arguments without exposing schema or value details."""
+_SAFE_ARGUMENT_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_-]{0,63}$")
+
+
+def _argument_problems(name: str, arguments: dict) -> list[str]:
+    """Explain invalid arguments by argument name, never echoing values.
+
+    Models correct a bad call when told which argument is wrong; a bare
+    "Invalid tool arguments" left Claude Code guessing and giving up.
+    """
     validator = _tool_validator(name)
     if validator is None:
-        return False
+        return ["tool schema unavailable"]
+    schema = TOOLS_REGISTRY[name]["definition"]["inputSchema"]
+    known = schema.get("properties", {})
+    problems: list[str] = []
+    unknown = [key for key in arguments if key not in known]
+    if unknown:
+        shown = [key for key in unknown if _SAFE_ARGUMENT_NAME.match(str(key))][:5]
+        label = ", ".join(f"'{key}'" for key in shown) or "an unrecognised name"
+        problems.append(f"unknown argument {label}; expected one of: {', '.join(known)}")
     try:
-        return bool(validator.is_valid(arguments))
+        errors = sorted(validator.iter_errors(arguments), key=lambda e: list(e.path))
     except TypeError:
-        return False
+        return [*problems, "arguments could not be validated"]
+    for error in errors[:5]:
+        if error.validator == "required":
+            missing = [key for key in schema.get("required", []) if key not in arguments]
+            problems.extend(f"missing required argument '{key}'" for key in missing)
+        elif error.path and str(error.path[0]) in known:
+            field = str(error.path[0])
+            rule = known[field]
+            if error.validator == "enum" and "enum" in rule:
+                allowed = ", ".join(str(v) for v in rule["enum"])
+                problems.append(f"argument '{field}' must be one of: {allowed}")
+            elif "type" in rule:
+                problems.append(f"argument '{field}' must be of type {rule['type']}")
+            else:
+                problems.append(f"argument '{field}' is invalid")
+        else:
+            problems.append("arguments do not match the tool's input schema")
+    return list(dict.fromkeys(problems))
+
+
+def _validate_tool_arguments(name: str, arguments: dict) -> bool:
+    return not _argument_problems(name, arguments)
+
+
+def _invalid_arguments_message(name: str, arguments: Any) -> str:
+    if not isinstance(arguments, dict) or name not in TOOLS_REGISTRY:
+        return "Invalid tool arguments"
+    problems = _argument_problems(name, arguments)
+    return "Invalid tool arguments: " + "; ".join(problems) if problems else "Invalid tool arguments"
 
 
 def _input_required_result(result: dict[str, Any]) -> dict[str, Any]:
@@ -559,7 +603,7 @@ async def _handle_tools_call(params: dict) -> dict:
         return {"content": [{"type": "text", "text": "Unknown tool"}], "isError": True}
     if not _validate_tool_arguments(name, arguments):
         return {
-            "content": [{"type": "text", "text": "Invalid tool arguments"}],
+            "content": [{"type": "text", "text": _invalid_arguments_message(name, arguments)}],
             "isError": True,
         }
 
@@ -642,7 +686,11 @@ def _validate_rpc_body(body: Any) -> tuple[dict | None, dict | None]:
         if params.get("name") in TOOLS_REGISTRY and not _validate_tool_arguments(
             params["name"], params.get("arguments", {})
         ):
-            return None, _jsonrpc_error(req_id, -32602, "Invalid tool arguments")
+            return None, _jsonrpc_error(
+                req_id,
+                -32602,
+                _invalid_arguments_message(params["name"], params.get("arguments", {})),
+            )
     return body, None
 
 

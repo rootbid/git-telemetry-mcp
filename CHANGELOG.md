@@ -60,6 +60,16 @@ identifier so the history remains auditable against Git.
   execution failed"; it now says that the time limit was reached.
 - Tag, branch and commit names work as time anchors (`since=v7.4-rc7`).
   Only `HEAD~N` worked before; other names fell back to the last hour.
+- Invalid tool arguments are explained by name: missing required arguments,
+  wrong types, enum values, and unknown arguments together with the expected
+  ones. Values are never echoed. Unknown arguments are now rejected instead of
+  ignored. Claude Code guessed `base`/`head` for `conflict_prelim_check` and,
+  told only "Invalid tool arguments", gave up on the tools.
+- Calling a tool without `repo_path` when the server's own directory is not a
+  usable repository now says to pass the repository's absolute path, and every
+  `repo_path` description says so. With this, Claude Code retries with
+  `repo_path` itself; a merge question went from 54 s and nine shell commands
+  to 18 s through `conflict_prelim_check`.
 
 ## [0.2.1] — 2026-12-14
 

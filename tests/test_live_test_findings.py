@@ -464,3 +464,54 @@ async def test_tag_names_anchor_time_ranges(temp_git_repo):
 async def test_option_or_range_shaped_refs_are_not_anchors(text, temp_git_repo):
     resolved = await resolve_time_range(text, repo_path=str(temp_git_repo))
     assert resolved["resolved_from"] != "git_ref"
+
+
+# --- Fourth round: Claude Code calling the tools on its own ---
+
+
+@pytest.mark.asyncio
+async def test_unknown_arguments_name_the_expected_ones():
+    # Claude Code guessed base/head for conflict_prelim_check.
+    result = await _handle_tools_call(
+        {
+            "name": "conflict_prelim_check",
+            "arguments": {"base": "main", "head": "feature"},
+        }
+    )
+    text = result["content"][0]["text"]
+    assert result["isError"] is True
+    assert "unknown argument 'base', 'head'" in text
+    assert "target_branch" in text and "source_branch" in text
+
+
+@pytest.mark.asyncio
+async def test_missing_and_enum_arguments_are_named_without_values():
+    missing = await _handle_tools_call({"name": "dev_activity", "arguments": {}})
+    assert "missing required argument 'since'" in missing["content"][0]["text"]
+    bad_mode = await _handle_tools_call(
+        {"name": "safe_git_reset", "arguments": {"mode": "hard-secret-value"}}
+    )
+    text = bad_mode["content"][0]["text"]
+    assert "argument 'mode' must be one of: --hard, --soft, --mixed" in text
+    assert "hard-secret-value" not in text
+
+
+@pytest.mark.asyncio
+async def test_unsafe_argument_names_are_not_echoed():
+    result = await _handle_tools_call(
+        {"name": "git_timeline", "arguments": {"since": "1.day.ago", "x\r\nInjected: 1": 1}}
+    )
+    text = result["content"][0]["text"]
+    assert "Injected" not in text
+    assert "unknown argument an unrecognised name" in text
+
+
+@pytest.mark.asyncio
+async def test_missing_repo_path_tells_the_caller_to_send_one(
+    tmp_path, monkeypatch
+):
+    monkeypatch.chdir(tmp_path)  # the server runs outside any repository
+    result = await _handle_tools_call({"name": "get_active_context_pack", "arguments": {}})
+    text = result["content"][0]["text"]
+    assert text.startswith("Invalid repo_path: repo_path was not given")
+    assert "absolute path" in text
