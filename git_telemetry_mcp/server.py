@@ -20,7 +20,7 @@ from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 
 from git_telemetry_mcp.privacy import scrub_data, scrub_text
-from git_telemetry_mcp.process import run_git, validate_repo_path
+from git_telemetry_mcp.process import RepoPathError, run_git, validate_repo_path
 from git_telemetry_mcp.schema import serialize_telemetry_payload
 from git_telemetry_mcp.temporal import resolve_time_range
 from git_telemetry_mcp.tools import TOOLS_REGISTRY
@@ -33,6 +33,14 @@ from git_telemetry_mcp.tools.working_dir_delta import working_dir_delta
 logger = logging.getLogger("git_telemetry_mcp")
 
 MCP_PROTOCOL_VERSION = "2026-07-28"
+# Newest first. initialize answers with the client's version when it is listed
+# here, as the MCP lifecycle requires, and with the newest version otherwise.
+SUPPORTED_PROTOCOL_VERSIONS = (
+    MCP_PROTOCOL_VERSION,
+    "2025-11-25",
+    "2025-06-18",
+    "2025-03-26",
+)
 SERVER_INFO = {"name": "git-telemetry-mcp", "version": "0.2.1"}
 TOOLS_LIST_TTL_MS = 600_000
 RESOURCE_MAX_BYTES = 100_000
@@ -115,8 +123,17 @@ def _jsonrpc_error(id: Any, code: int, message: str) -> dict:
     return {"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}}
 
 
-def _mcp_headers() -> dict[str, str]:
-    return {"MCP-Protocol-Version": MCP_PROTOCOL_VERSION}
+def _negotiate_protocol_version(requested: Any) -> str:
+    if isinstance(requested, str) and requested in SUPPORTED_PROTOCOL_VERSIONS:
+        return requested
+    return MCP_PROTOCOL_VERSION
+
+
+def _mcp_headers(request: Request | None = None) -> dict[str, str]:
+    requested = (
+        request.headers.get("mcp-protocol-version") if request is not None else None
+    )
+    return {"MCP-Protocol-Version": _negotiate_protocol_version(requested)}
 
 
 def _method_error(message: str) -> dict:
@@ -231,6 +248,8 @@ async def _validate_repo_path(repo_path: Any) -> str | None:
     """Return a stable error without echoing caller filesystem identity."""
     try:
         await validate_repo_path(repo_path)
+    except RepoPathError as exc:
+        return f"Invalid repo_path: {exc.reason}"
     except (TypeError, ValueError, OSError):
         return "Invalid repo_path"
     return None
@@ -301,8 +320,9 @@ def _compact(text: str, limit: int = 8_000) -> str:
 
 
 async def _handle_initialize(params: dict) -> dict:
+    requested = params.get("protocolVersion") if isinstance(params, dict) else None
     return {
-        "protocolVersion": MCP_PROTOCOL_VERSION,
+        "protocolVersion": _negotiate_protocol_version(requested),
         "capabilities": {
             "tools": {"listChanged": False},
             "resources": {"listChanged": False},
@@ -332,6 +352,48 @@ async def _latest_commit_delta(repo_path: str) -> dict:
             or "Unable to read latest commit"
         }
     return {"diff": result.stdout.decode(errors="replace")}
+
+
+def _standup_lines(events: Any, limit: int = 10) -> list[str]:
+    """One line per piece of work, newest first.
+
+    The timeline reports a single commit several times: as a commit, as HEAD
+    and branch reflog entries, and as a branch tip. A standup wants each
+    commit once, plus reflog actions (checkouts, merges, resets) that did not
+    create a commit.
+    """
+    if not isinstance(events, list):
+        return []
+    dict_events = [event for event in events if isinstance(event, dict)]
+    commit_shas = {
+        str(event.get("sha", ""))[:7]
+        for event in dict_events
+        if event.get("type") == "commit"
+    }
+    lines: list[str] = []
+    seen: set[str] = set()
+    for event in dict_events:
+        kind = event.get("type")
+        sha = str(event.get("sha", ""))[:7]
+        if kind == "commit":
+            line = f"- commit {sha}: {event.get('message', '')}"
+        elif kind in ("reflog", "stash"):
+            action = str(event.get("action", ""))
+            creates_listed_commit = action.startswith(
+                ("commit", "merge", "cherry-pick", "revert")
+            )
+            if kind == "reflog" and creates_listed_commit and sha in commit_shas:
+                continue
+            line = f"- {kind}: {event.get('message') or event.get('action') or sha}"
+        else:
+            continue
+        if line in seen:
+            continue
+        seen.add(line)
+        lines.append(line)
+        if len(lines) >= limit:
+            break
+    return lines
 
 
 async def _handle_resources_read(params: dict) -> dict:
@@ -371,11 +433,7 @@ async def _handle_resources_read(params: dict) -> dict:
             events = timeline_data.get("events", [])
         else:
             summary, events = str(timeline_data), []
-        event_lines = [
-            f"- {event.get('type', 'activity')}: {event.get('message') or event.get('action') or event.get('sha', '')}"
-            for event in events[:10]
-            if isinstance(event, dict)
-        ]
+        event_lines = _standup_lines(events)
         markdown = "# Standup\n\n## Summary\n" + str(summary)
         if event_lines:
             markdown += "\n\n## Recent activity\n" + "\n".join(event_lines)
@@ -400,7 +458,6 @@ async def _handle_resources_read(params: dict) -> dict:
         resource["mimeType"],
         repo_path,
     )
-
 
 
 async def _handle_prompts_list(params: dict) -> dict:
@@ -523,6 +580,11 @@ async def _handle_tools_call(params: dict) -> dict:
             if isinstance(parsed, dict):
                 response["structuredContent"] = scrub_data(parsed, include_paths=True)
         return response
+    except RepoPathError as exc:
+        return {
+            "content": [{"type": "text", "text": f"Invalid repo_path: {exc.reason}"}],
+            "isError": True,
+        }
     except Exception:  # noqa: BLE001 — transport boundary must contain tool failures
         return {
             "content": [{"type": "text", "text": "Tool execution failed"}],
@@ -564,6 +626,7 @@ def _validate_rpc_body(body: Any) -> tuple[dict | None, dict | None]:
         ):
             return None, _jsonrpc_error(req_id, -32602, "Invalid tool arguments")
     return body, None
+
 
 # One semaphore per event loop: asyncio primitives bind to the loop that first
 # waits on them, and tests (or embedders) may run several loops in a process.
@@ -778,7 +841,9 @@ async def mcp_post(request: Request) -> Response:
     except RecursionError:
         # Pathologically nested params can exhaust validation/scrubbing depth.
         request_id = body.get("id") if isinstance(body, dict) else None
-        if not isinstance(request_id, (str, int, float)) or isinstance(request_id, bool):
+        if not isinstance(request_id, (str, int, float)) or isinstance(
+            request_id, bool
+        ):
             request_id = None
         response = _jsonrpc_error(request_id, -32603, "Internal error")
     if session_id and session_id in _sse_sessions:
@@ -787,11 +852,11 @@ async def mcp_post(request: Request) -> Response:
             if queue.full():
                 queue.get_nowait()
             queue.put_nowait(response)
-        return Response(status_code=202, headers=_mcp_headers())
+        return Response(status_code=202, headers=_mcp_headers(request))
     if response is None:
-        return Response(status_code=202, headers=_mcp_headers())
+        return Response(status_code=202, headers=_mcp_headers(request))
 
-    resp_headers = _mcp_headers()
+    resp_headers = _mcp_headers(request)
     if isinstance(body, dict):
         # Echo only server-known names: caller text in a header can contain
         # CR/LF or non-Latin-1 characters that break the response.
@@ -804,6 +869,11 @@ async def mcp_post(request: Request) -> Response:
                 resp_headers["Mcp-Name"] = params["name"]
         if body.get("method") == "initialize":
             resp_headers["Mcp-Session-Id"] = str(uuid.uuid4())
+            result = response.get("result") if isinstance(response, dict) else None
+            if isinstance(result, dict) and isinstance(
+                result.get("protocolVersion"), str
+            ):
+                resp_headers["MCP-Protocol-Version"] = result["protocolVersion"]
     return JSONResponse(response, headers=resp_headers)
 
 

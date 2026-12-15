@@ -68,9 +68,11 @@ DEFAULT_SECRET_PATTERNS: list[str] = [
     r"(?<![A-Za-z0-9])azdpat_[A-Za-z0-9]{20,}(?![A-Za-z0-9])",
     r"(?<![A-Za-z0-9])(?:azdo|azure[_-]?devops)[_-]?(?:pat|token)[_-]?[A-Za-z0-9]{20,84}(?![A-Za-z0-9])",
     r"(?i)(?:account[_-]?key|shared[_-]?access[_-]?signature)\s*=\s*['\"]?[^;\s'\"]+['\"]?",
+    # Credential-named assignments. The name may carry any prefix, so
+    # OPENAI_API_KEY, STRIPE_SECRET_KEY and PGPASSWORD are covered too.
     # Quoted credential values may contain spaces; redact the whole quoted value.
-    r"(?i)(?<![a-z0-9_-])['\"]?(?:api[_-]?key|apikey|(?:[a-z0-9]+[_-])*(?:token|tokens|secret|secrets|password|passwd|passphrase|credential|credentials|pat)|auth(?:entication)?[_-]?token|access[_-]?token|refresh[_-]?token|id[_-]?token|bearer[_-]?token|client[_-]?secret|private[_-]?key|encryption[_-]?key|signing[_-]?key|webhook[_-]?secret|azure[_-]?devops[_-]?(?:pat|token))['\"]?\s*[:=]\s*(?:\"[^\"\n]*\"|'[^'\n]*')",
-    r"(?i)(?<![a-z0-9_-])['\"]?(?:api[_-]?key|apikey|(?:[a-z0-9]+[_-])*(?:token|tokens|secret|secrets|password|passwd|passphrase|credential|credentials|pat)|auth(?:entication)?[_-]?token|access[_-]?token|refresh[_-]?token|id[_-]?token|bearer[_-]?token|client[_-]?secret|private[_-]?key|encryption[_-]?key|signing[_-]?key|webhook[_-]?secret|azure[_-]?devops[_-]?(?:pat|token))['\"]?\s*[:=]\s*['\"]?[^\s'\",}{\]]+['\"]?",
+    r"(?i)(?<![a-z0-9_-])['\"]?(?:[a-z0-9]+[_-])*(?:api[_-]?key|apikey|secret[_-]?key|access[_-]?key|[a-z0-9]*pass(?:word|wd)|[a-z]*sql[_-]?pwd|token|tokens|secret|secrets|passphrase|credential|credentials|pat|auth(?:entication)?[_-]?token|access[_-]?token|refresh[_-]?token|id[_-]?token|bearer[_-]?token|client[_-]?secret|private[_-]?key|encryption[_-]?key|signing[_-]?key|webhook[_-]?secret|azure[_-]?devops[_-]?(?:pat|token))['\"]?\s*[:=]\s*(?:\"[^\"\n]*\"|'[^'\n]*')",
+    r"(?i)(?<![a-z0-9_-])['\"]?(?:[a-z0-9]+[_-])*(?:api[_-]?key|apikey|secret[_-]?key|access[_-]?key|[a-z0-9]*pass(?:word|wd)|[a-z]*sql[_-]?pwd|token|tokens|secret|secrets|passphrase|credential|credentials|pat|auth(?:entication)?[_-]?token|access[_-]?token|refresh[_-]?token|id[_-]?token|bearer[_-]?token|client[_-]?secret|private[_-]?key|encryption[_-]?key|signing[_-]?key|webhook[_-]?secret|azure[_-]?devops[_-]?(?:pat|token))['\"]?\s*[:=]\s*['\"]?[^\s'\",}{\]]+['\"]?",
     # TOKEN=secret is still a credential and must not leak.  Quotes around
     # JSON/YAML keys and values are consumed as part of the redacted span.
     # JWT tokens (three base64url segments separated by dots)
@@ -114,7 +116,7 @@ def _scoped_pattern(raw_pattern: str) -> str:
     match = re.match(r"^\(\?([aiLmsux]+)\)", raw_pattern)
     if match is None:
         return f"(?:{raw_pattern})"
-    return f"(?{match.group(1)}:{raw_pattern[match.end():]})"
+    return f"(?{match.group(1)}:{raw_pattern[match.end() :]})"
 
 
 @lru_cache(maxsize=_PATTERN_CACHE_SIZE)

@@ -5,7 +5,26 @@ identifier so the history remains auditable against Git.
 
 ## [Unreleased]
 
-No changes yet.
+### Fixes
+
+- `initialize` now answers with the client's protocol version when the server
+  supports it (2025-03-26 through 2026-07-28), and later responses echo the
+  client's `MCP-Protocol-Version` header. Previously the server always
+  answered 2026-07-28, and Claude Code, which asks for 2025-11-25, refused to
+  connect.
+- Confirmation prompts from `safe_git_reset` and `safe_git_checkout` now put
+  the confirmation id and the `confirm=true` instruction in the text content,
+  and both tools declare `confirm` in their input schema. Clients that predate
+  `input_required` results only show the text.
+- Secret scrubbing covers credential names with any prefix: `PGPASSWORD`,
+  `MYSQL_PWD`, `STRIPE_SECRET_KEY`, `DJANGO_SECRET_KEY`, and `OPENAI_API_KEY`
+  with a value in no known token format all leaked through `dev_activity`.
+- The `telemetry://history/standup` resource lists each commit once. It
+  previously repeated a commit for its HEAD and branch reflog entries and its
+  branch tip.
+- A rejected `repo_path` now reports why (outside
+  `GIT_TELEMETRY_ALLOWED_ROOTS`, not a Git worktree, not a directory, path does
+  not exist) instead of "Tool execution failed". The path itself is not echoed.
 
 ## [0.2.1] — 2026-12-14
 

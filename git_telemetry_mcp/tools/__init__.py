@@ -367,6 +367,10 @@ TOOLS_REGISTRY: dict[str, dict] = {
                     "type": "string",
                     "description": "Confirmation ID from previous input_required response.",
                 },
+                "confirm": {
+                    "type": "boolean",
+                    "description": "Set to true together with confirmation_id to run the operation.",
+                },
             },
         },
         data_schema={
@@ -405,6 +409,10 @@ TOOLS_REGISTRY: dict[str, dict] = {
                 "confirmation_id": {
                     "type": "string",
                     "description": "Confirmation ID from previous input_required response.",
+                },
+                "confirm": {
+                    "type": "boolean",
+                    "description": "Set to true together with confirmation_id to run the operation.",
                 },
             },
             "required": ["target"],
