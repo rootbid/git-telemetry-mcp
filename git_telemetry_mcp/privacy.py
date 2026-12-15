@@ -23,8 +23,9 @@ DEFAULT_SECRET_PATTERNS: list[str] = [
     # Authorization headers
     r"(?i)authorization\s*:\s*(?:Bearer|Basic|Digest|HOBA|Mutual|AWS4-HMAC-SHA256)\s+[A-Za-z0-9._\-~+/=]+",
     # URLs with embedded credentials (e.g. https://user:pass@host). The
-    # password may contain "/", so it runs to the last "@" before whitespace.
-    r"(?i)[a-z0-9+\-.]+://[^:\s/@]+:[^@\s]+@[^\s/]+",
+    # password may contain "/", so it runs to the last "@" before whitespace,
+    # within 512 characters. The bounds and lookbehinds keep matching linear.
+    r"(?i)(?<![a-z0-9+\-.])[a-z][a-z0-9+\-.]*://[^:\s/@]{1,256}:[^@\s]{1,512}@[^\s/]+",
     # Token-only userinfo (e.g. https://<token>@github.com); the length floor
     # keeps ordinary usernames such as git@ readable.
     r"(?i)\bhttps?://[^\s/@:]{16,}@[^\s/]+",
@@ -83,7 +84,7 @@ DEFAULT_SECRET_PATTERNS: list[str] = [
 # default: secret redaction only.  These patterns are deliberately narrower
 # than a catch-all path/email expression to avoid changing normal telemetry.
 PII_PATTERNS: tuple[str, ...] = (
-    r"(?i)\b[\w.!#$%&'*+/=?^`{|}~-]+@(?:[a-z0-9-]+\.)+[a-z]{2,}\b",
+    r"(?i)(?<![\w.!#$%&'*+/=?^`{|}~-])[\w.!#$%&'*+/=?^`{|}~-]{1,256}@(?:[a-z0-9-]{1,63}\.)+[a-z]{2,}\b",
     r"(?<!\w)(?:\+?\d[\d(). -]{7,}\d)(?!\w)",
     r"(?<!\w)(?:\d{1,3}\.){3}\d{1,3}(?!\w)",
 )

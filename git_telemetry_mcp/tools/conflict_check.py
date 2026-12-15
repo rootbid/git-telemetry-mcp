@@ -18,7 +18,8 @@ async def conflict_prelim_check(arguments: dict) -> str:
             *branch_cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
         )
         out, _ = await proc.communicate()
-        source_branch = out.decode().strip()
+        # Detached HEAD (mid-rebase, bisect, CI checkouts) has no branch name.
+        source_branch = out.decode().strip() or "HEAD"
 
     # Branch names reach Git argv; reject anything Git could parse as an option.
     for label, value in (("source_branch", source_branch), ("target_branch", target_branch)):

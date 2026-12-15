@@ -449,6 +449,14 @@ async def _resolve_ordinal(
     return await (provider or GitTemporalProvider(repo_path)).ordinal(count, action)
 
 
+_FALLBACK_WARNINGS = {
+    "fallback": "Could not interpret {original!r}; showing the last hour instead.",
+    "reflog_ordinal_unresolved": (
+        "History has fewer events than {original!r} asks for; showing the last hour instead."
+    ),
+}
+
+
 def _result(
     since: str,
     until: str,
@@ -457,7 +465,7 @@ def _result(
     original: str,
     anchor: str | None = None,
 ) -> dict[str, Any]:
-    return {
+    result = {
         "since": since,
         "until": until,
         "resolved_from": resolved_from,
@@ -465,6 +473,35 @@ def _result(
         "original": original,
         "anchor": anchor,
     }
+    template = _FALLBACK_WARNINGS.get(resolved_from)
+    if template:
+        result["warning"] = template.format(original=str(original)[:80])
+    return result
+
+
+def range_warning(resolved: dict[str, Any]) -> dict[str, str]:
+    """``{"warning": ...}`` when a range fell back to a default window, else ``{}``.
+
+    Tools splice this into their ``range`` output so an assistant cannot read
+    "0 commits in the last hour" as the answer to a request it misunderstood.
+    """
+    warning = resolved.get("warning")
+    return {"warning": warning} if isinstance(warning, str) else {}
+
+
+def parse_calendar_phrase(text: str, now: datetime) -> tuple[datetime, datetime] | None:
+    """Whole local days and weeks: today, yesterday, this week, last week."""
+    normalized = " ".join(text.strip().lower().split()) if isinstance(text, str) else ""
+    local = now.astimezone()
+    midnight = local.replace(hour=0, minute=0, second=0, microsecond=0)
+    monday = midnight - timedelta(days=midnight.weekday())
+    windows = {
+        "today": (midnight, local),
+        "yesterday": (midnight - timedelta(days=1), midnight),
+        "this week": (monday, local),
+        "last week": (monday - timedelta(days=7), monday),
+    }
+    return windows.get(normalized)
 
 
 async def resolve_time_range(
@@ -522,6 +559,10 @@ async def resolve_time_range(
     if seconds is not None:
         return _result(_iso(now - timedelta(seconds=seconds)), now_iso, resolved_from, 1.0, expr)
 
+    calendar = parse_calendar_phrase(lower, now)
+    if calendar:
+        return _result(_iso(calendar[0]), _iso(calendar[1]), "calendar", 0.9, expr)
+
     colloquial = parse_colloquial(lower, now)
     if colloquial:
         return _result(_iso(colloquial[0]), _iso(colloquial[1]), "colloquial", 0.6, expr)
@@ -555,4 +596,6 @@ async def resolve_time_bounds(
     )
     resolved["until"] = upper_resolved["since"]
     resolved["confidence"] = min(resolved["confidence"], upper_resolved["confidence"])
+    if "warning" in upper_resolved and "warning" not in resolved:
+        resolved["warning"] = upper_resolved["warning"].replace("Could not", "Upper bound: could not", 1)
     return resolved

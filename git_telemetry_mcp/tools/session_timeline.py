@@ -12,7 +12,11 @@ from typing import Any
 
 from git_telemetry_mcp.schema import serialize_telemetry_payload
 from git_telemetry_mcp.sessions import segment_sessions, select_session
-from git_telemetry_mcp.temporal import GitTemporalProvider, resolve_time_bounds
+from git_telemetry_mcp.temporal import (
+    GitTemporalProvider,
+    range_warning,
+    resolve_time_bounds,
+)
 
 _MAX_TIMELINE_EVENTS = 1000
 
@@ -137,6 +141,7 @@ async def get_session_timeline(arguments: dict) -> str:
             "resolved_from": resolved["resolved_from"],
             "confidence": resolved["confidence"],
             "anchor": resolved.get("anchor"),
+            **range_warning(resolved),
         },
         "events": events[:50],
         "recently_modified_files": [fpath for fpath, _mtime in modified_files],

@@ -13,7 +13,7 @@ from datetime import UTC, datetime
 
 from git_telemetry_mcp.cache import SNAPSHOT_CACHE, git_state, make_cache_key
 from git_telemetry_mcp.schema import serialize_telemetry_payload
-from git_telemetry_mcp.temporal import resolve_time_range
+from git_telemetry_mcp.temporal import range_warning, resolve_time_range
 from git_telemetry_mcp.tools.dev_activity import dev_activity
 from git_telemetry_mcp.tools.git_timeline import git_timeline
 from git_telemetry_mcp.tools.working_dir_delta import working_dir_delta
@@ -102,6 +102,7 @@ async def get_temporal_snapshot(arguments: dict) -> str:
             "resolved_from": resolved["resolved_from"],
             "confidence": resolved["confidence"],
             "anchor": resolved.get("anchor"),
+            **range_warning(resolved),
         },
         "repo_path": repo_path,
         "granularity": granularity,

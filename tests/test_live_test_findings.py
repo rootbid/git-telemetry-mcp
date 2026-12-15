@@ -2,11 +2,13 @@
 
 import json
 import subprocess
+import time
 from pathlib import Path
 
 import pytest
 from starlette.requests import Request
 
+from git_telemetry_mcp.porcelain import parse_porcelain_v2
 from git_telemetry_mcp.privacy import scrub_text
 from git_telemetry_mcp.server import (
     MCP_PROTOCOL_VERSION,
@@ -15,7 +17,13 @@ from git_telemetry_mcp.server import (
     _standup_lines,
     mcp_post,
 )
+from git_telemetry_mcp.temporal import resolve_time_range
+from git_telemetry_mcp.tools import TOOLS_REGISTRY
+from git_telemetry_mcp.tools.active_context_pack import get_active_context_pack
+from git_telemetry_mcp.tools.conflict_check import conflict_prelim_check
+from git_telemetry_mcp.tools.git_timeline import git_timeline
 from git_telemetry_mcp.tools.safe_operations import safe_git_reset
+from git_telemetry_mcp.tools.working_dir_delta import working_dir_delta
 
 
 async def _post(body: dict, headers: dict | None = None):
@@ -201,3 +209,149 @@ async def test_confirmation_text_tells_older_clients_how_to_proceed(
     text = result["content"][0]["text"]
     assert f'confirmation_id="{token}"' in text
     assert "confirm=true" in text
+
+
+# --- Second round: edge-case repositories ---
+
+def _git(repo: Path, *args: str, check: bool = True) -> None:
+    subprocess.run(["git", "-C", str(repo), *args], check=check, capture_output=True)
+
+
+def _data(text: str) -> dict:
+    return json.loads(text)["data"]
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "x" * 50_000,  # a long commit message froze the server for over 12 minutes
+        "aB3" * 17_000,
+        "a." * 25_000,
+        "a-" * 25_000,
+        "a=" * 25_000,
+        "s://" * 12_500,
+        "x-" * 25_000,
+    ],
+)
+def test_scrubbing_long_runs_is_linear(text):
+    start = time.monotonic()
+    scrub_text(text, include_paths=True)
+    assert time.monotonic() - start < 2.0
+
+
+def test_url_credentials_still_redacted_after_regex_bounds():
+    out = scrub_text("git clone https://deploy:p/ss@github.com/org/repo")
+    assert "p/ss" not in out
+
+
+def test_porcelain_paths_keep_spaces_and_unicode():
+    lines = [
+            "# branch.oid abc",
+            "1 .M N... 100644 100644 100644 aaa aaa docs/release notes.md",
+            "2 R. N... 100644 100644 100644 aaa aaa R100 new name.py\told name.py",
+            "u UU N... 100644 100644 100644 100644 aaa bbb ccc conflicted file.c",
+            "? données/ünïcödé file.txt",
+    ]
+    text = "\n".join(lines)
+    assert [(e.kind, e.path) for e in parse_porcelain_v2(text)] == [
+        ("1", "docs/release notes.md"),
+        ("2", "new name.py"),
+        ("u", "conflicted file.c"),
+        ("?", "données/ünïcödé file.txt"),
+    ]
+
+
+@pytest.fixture
+def repo_with_unicode_change(temp_git_repo):
+    target = temp_git_repo / "données" / "ünïcödé file.txt"
+    target.parent.mkdir()
+    target.write_text("one\n")
+    _git(temp_git_repo, "add", "-A")
+    _git(temp_git_repo, "commit", "-qm", "add file")
+    target.write_text("two\n")
+    return temp_git_repo
+
+
+@pytest.mark.asyncio
+async def test_modified_files_report_full_unicode_paths(repo_with_unicode_change):
+    repo = str(repo_with_unicode_change)
+    pack = _data(await get_active_context_pack({"repo_path": repo}))
+    delta = _data(await working_dir_delta({"repo_path": repo}))
+    assert pack["modified_files"] == ["données/ünïcödé file.txt"]
+    assert delta["unstaged"]["files"] == ["données/ünïcödé file.txt"]
+
+
+@pytest.fixture
+def detached_repo(temp_git_repo):
+    (temp_git_repo / "b.txt").write_text("b\n")
+    _git(temp_git_repo, "add", "b.txt")
+    _git(temp_git_repo, "commit", "-qm", "second")
+    _git(temp_git_repo, "checkout", "-q", "--detach", "HEAD~1")
+    return temp_git_repo
+
+
+@pytest.mark.asyncio
+async def test_detached_head_is_named_in_context_pack(detached_repo):
+    data = _data(await get_active_context_pack({"repo_path": str(detached_repo)}))
+    assert data["state"]["detached_head"] is True
+    assert data["summary"].startswith("On detached HEAD at ")
+
+
+@pytest.mark.asyncio
+async def test_conflict_check_works_from_detached_head(detached_repo):
+    data = _data(
+        await conflict_prelim_check(
+            {"repo_path": str(detached_repo), "target_branch": "main"}
+        )
+    )
+    assert "error" not in data
+    assert data["source_branch"] == "HEAD"
+    assert data["behind"] == 1
+
+
+@pytest.fixture
+def repo_mid_merge(temp_git_repo):
+    readme = temp_git_repo / "README.md"
+    _git(temp_git_repo, "checkout", "-qb", "side")
+    readme.write_text("side\n")
+    _git(temp_git_repo, "commit", "-qam", "side")
+    _git(temp_git_repo, "checkout", "-q", "main")
+    readme.write_text("main\n")
+    _git(temp_git_repo, "commit", "-qam", "main")
+    _git(temp_git_repo, "merge", "side", check=False)
+    return temp_git_repo
+
+
+@pytest.mark.asyncio
+async def test_working_dir_delta_lists_conflicted_files(repo_mid_merge):
+    data = _data(await working_dir_delta({"repo_path": str(repo_mid_merge)}))
+    assert data["unmerged"] == ["README.md"]
+    assert "1 unmerged" in data["summary"]
+
+
+@pytest.mark.asyncio
+async def test_unparseable_time_range_is_flagged(temp_git_repo):
+    data = _data(await git_timeline({"repo_path": str(temp_git_repo), "since": "banana"}))
+    assert "Could not interpret 'banana'" in data["range"]["warning"]
+
+
+@pytest.mark.asyncio
+async def test_parsed_time_range_has_no_warning(temp_git_repo):
+    data = _data(
+        await git_timeline({"repo_path": str(temp_git_repo), "since": "2.hours.ago"})
+    )
+    assert "warning" not in data["range"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("phrase", ["today", "yesterday", "this week", "last week"])
+async def test_calendar_phrases_resolve(phrase, temp_git_repo):
+    resolved = await resolve_time_range(phrase, repo_path=str(temp_git_repo))
+    assert resolved["resolved_from"] == "calendar"
+    assert resolved["since"] < resolved["until"]
+
+
+def test_stash_tool_says_it_stashes_immediately():
+    definition = TOOLS_REGISTRY["stash_and_isolate"]["definition"]
+    assert definition["description"].startswith("Immediately stashes")
+    assert "Not a subcommand" in definition["inputSchema"]["properties"]["operation"]["description"]

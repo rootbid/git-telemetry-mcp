@@ -25,6 +25,29 @@ identifier so the history remains auditable against Git.
 - A rejected `repo_path` now reports why (outside
   `GIT_TELEMETRY_ALLOWED_ROOTS`, not a Git worktree, not a directory, path does
   not exist) instead of "Tool execution failed". The path itself is not echoed.
+- Secret scrubbing ran in quadratic time on long runs of letters or digits.
+  A single commit with a 200 KB message kept the server busy for over 12
+  minutes, and because scrubbing runs on the event loop, every other client
+  waited too. Three patterns (URL credentials, e-mail addresses, and the
+  scheme part of URLs) now start only at the beginning of a run and have
+  bounded lengths; the same call takes under 3 seconds.
+- Paths with spaces or non-ASCII characters were truncated or C-quoted in
+  `get_active_context_pack` and `working_dir_delta` (`données/ünïcödé file.txt`
+  came back as `file.txt"`). Git now runs with `core.quotePath=false`, and
+  porcelain v2 status is parsed by field count.
+- `working_dir_delta` ignored unmerged (conflicted) files. They are listed
+  under `unmerged` and counted in the summary.
+- On a detached HEAD (mid-rebase, bisect, CI checkouts),
+  `get_active_context_pack` said `On ''`. It now says
+  `On detached HEAD at <sha>` and sets `state.detached_head`.
+  `conflict_prelim_check` failed there with a misleading "must not start with
+  '-'" error; it now checks `HEAD` against the target.
+- Time ranges that could not be parsed (`banana`, `9999.years.ago`) silently
+  became "the last hour". The result's `range` now carries a `warning`
+  saying so. `today`, `yesterday`, `this week` and `last week` are now
+  understood instead of falling back.
+- `stash_and_isolate` now says in its description that it stashes
+  immediately, and that `operation` is only a label.
 
 ## [0.2.1] — 2026-12-14
 

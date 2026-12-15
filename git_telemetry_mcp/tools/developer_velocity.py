@@ -3,7 +3,7 @@
 import asyncio
 
 from git_telemetry_mcp.schema import serialize_telemetry_payload
-from git_telemetry_mcp.temporal import resolve_time_bounds
+from git_telemetry_mcp.temporal import range_warning, resolve_time_bounds
 
 
 async def get_developer_velocity(arguments: dict) -> str:
@@ -105,7 +105,7 @@ async def get_developer_velocity(arguments: dict) -> str:
         day_counts[day] = day_counts.get(day, 0) + 1
 
     result = {
-        "range": {"since": since, "until": until},
+        "range": {"since": since, "until": until, **range_warning(resolved)},
         "total_commits": len(commits),
         "total_additions": total_additions,
         "total_deletions": total_deletions,

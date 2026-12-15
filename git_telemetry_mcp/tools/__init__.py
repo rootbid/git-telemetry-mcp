@@ -434,7 +434,12 @@ TOOLS_REGISTRY: dict[str, dict] = {
     "stash_and_isolate": _tool_entry(
         handler=stash_and_isolate,
         name="stash_and_isolate",
-        description="Automatically stashes uncommitted changes into a tagged checkpoint before risky operations.",
+        description=(
+            "Immediately stashes all uncommitted changes, untracked files included "
+            "(git stash push --include-untracked), as a tagged checkpoint before a "
+            "risky operation. 'operation' only labels the stash message. Returns the "
+            "command that restores the changes."
+        ),
         input_schema={
             "type": "object",
             "properties": {
@@ -445,7 +450,7 @@ TOOLS_REGISTRY: dict[str, dict] = {
                 "message": {"type": "string", "description": "Custom stash message."},
                 "operation": {
                     "type": "string",
-                    "description": "Name of operation triggering stash.",
+                    "description": "Label for the stash message, e.g. 'rebase'. Not a subcommand.",
                 },
             },
         },

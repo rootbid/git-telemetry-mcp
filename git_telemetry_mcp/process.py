@@ -116,6 +116,8 @@ _SAFE_GIT_CONFIG: tuple[str, ...] = (
     "core.hooksPath=/dev/null",
     "core.fsmonitor=false",
     "core.pager=cat",
+    # Report non-ASCII paths as UTF-8 instead of C-quoted octal escapes.
+    "core.quotePath=false",
     "diff.external=",
     "diff.trustExitCode=false",
     "log.showSignature=false",

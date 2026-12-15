@@ -2,6 +2,7 @@
 
 import asyncio
 
+from git_telemetry_mcp.porcelain import parse_porcelain_v2
 from git_telemetry_mcp.schema import serialize_telemetry_payload
 
 
@@ -80,22 +81,20 @@ async def working_dir_delta(arguments: dict) -> str:
     diff_out, _ = await procs[3].communicate()
     staged_diff_out, _ = await procs[4].communicate()
 
-    staged, unstaged, untracked = [], [], []
-    for line in status_out.decode().strip().splitlines():
-        if not line:
-            continue
-        if line.startswith("?"):
+    staged, unstaged, untracked, unmerged = [], [], [], []
+    for entry in parse_porcelain_v2(status_out.decode(errors="replace")):
+        if entry.kind == "?":
             # Untracked files, check for preliminary syntax detection (simple file extension)
-            file_path = line.split()[-1]
-            file_type = file_path.split(".")[-1] if "." in file_path else "unknown"
-            untracked.append({"file": file_path, "type": file_type})
-        elif line.startswith(("1", "2")):
-            xy = line.split()[1] if len(line.split()) > 1 else ".."
-            path = line.split()[-1]
-            if xy[0] != ".":
-                staged.append(path)
-            if xy[1] != ".":
-                unstaged.append(path)
+            name = entry.path.rsplit("/", 1)[-1]
+            file_type = name.split(".")[-1] if "." in name else "unknown"
+            untracked.append({"file": entry.path, "type": file_type})
+        elif entry.kind == "u":
+            unmerged.append(entry.path)
+        elif entry.kind in ("1", "2"):
+            if entry.xy[0] != ".":
+                staged.append(entry.path)
+            if entry.xy[1] != ".":
+                unstaged.append(entry.path)
 
     total_diff_text = diff_out.decode() + staged_diff_out.decode()
     change_entropy = _calculate_change_entropy(total_diff_text)
@@ -104,7 +103,11 @@ async def working_dir_delta(arguments: dict) -> str:
         "staged": {"files": staged, "stat": staged_stat_out.decode().strip()},
         "unstaged": {"files": unstaged, "stat": stat_out.decode().strip()},
         "untracked": untracked,
-        "summary": f"{len(staged)} staged, {len(unstaged)} unstaged, {len(untracked)} untracked",
+        "unmerged": unmerged,
+        "summary": (
+            f"{len(staged)} staged, {len(unstaged)} unstaged, {len(untracked)} untracked"
+            + (f", {len(unmerged)} unmerged (conflicts)" if unmerged else "")
+        ),
         "change_entropy": change_entropy,
     }
 
