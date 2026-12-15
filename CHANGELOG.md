@@ -7,6 +7,11 @@ identifier so the history remains auditable against Git.
 
 ### Fixes
 
+- `stash_and_isolate` rewrote the working tree without the
+  `GIT_TELEMETRY_ENABLE_DESTRUCTIVE` opt-in that `safe_git_reset` and
+  `safe_git_checkout` require, although it is annotated `destructiveHint`.
+  It now returns the same disabled-by-default error unless an operator sets
+  the variable.
 - `initialize` now answers with the client's protocol version when the server
   supports it (2025-03-26 through 2026-07-28), and later responses echo the
   client's `MCP-Protocol-Version` header. Previously the server always

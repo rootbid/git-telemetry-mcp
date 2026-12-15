@@ -93,6 +93,6 @@ placing it behind a network-facing proxy.
 - **16 MCP Tools:** Context packs, reflog timelines, dirty diff summaries, shell correlation, dry-run merge checks, stale branch detection, and smart commit generation.
 - **Privacy boundary:** The serializer scrubs known secret patterns and configured path patterns before telemetry or prompt return. It is defense in depth, not a guarantee that arbitrary command text or repository data is safe to disclose.
 - **Telemetry envelope:** Successful tool results use a `telemetry_payload` envelope (`timezone_offset`, `repo_checksum`, `confidence_score`, `data`); tool arguments are validated against advertised `inputSchema` before execution.
-- **Safe destructive operations:** `safe_git_reset` and `safe_git_checkout` require the documented two-round-trip `input_required` confirmation flow.
+- **Safe destructive operations:** `safe_git_reset`, `safe_git_checkout` and `stash_and_isolate` are disabled unless the operator sets `GIT_TELEMETRY_ENABLE_DESTRUCTIVE=1`; reset and checkout also require the documented two-round-trip `input_required` confirmation flow.
 
 For complete documentation, tool reference, argument schemas, sample outputs, and protocol details, see [HANDBOOK.md](HANDBOOK.md).

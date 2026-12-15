@@ -115,6 +115,20 @@ async def test_destructive_operations_are_disabled_by_default(
 
 
 @pytest.mark.asyncio
+async def test_stash_and_isolate_requires_destructive_opt_in(
+    temp_git_repo, monkeypatch
+):
+    monkeypatch.delenv("GIT_TELEMETRY_ENABLE_DESTRUCTIVE", raising=False)
+    (temp_git_repo / "README.md").write_text("uncommitted\n")
+    result = await _call("stash_and_isolate", {"repo_path": str(temp_git_repo)})
+    data = _data(result)
+    assert data["stashed"] is False
+    assert "GIT_TELEMETRY_ENABLE_DESTRUCTIVE" in data["error"]
+    assert _git(temp_git_repo, "stash", "list") == ""
+    assert (temp_git_repo / "README.md").read_text() == "uncommitted\n"
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("name", "arguments"),
     [

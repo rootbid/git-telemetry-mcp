@@ -4,12 +4,24 @@ import asyncio
 from datetime import UTC, datetime
 
 from git_telemetry_mcp.schema import serialize_telemetry_payload
+from git_telemetry_mcp.tools.safe_operations import (
+    _DESTRUCTIVE_DISABLED_MESSAGE,
+    destructive_operations_enabled,
+)
 
 
 async def stash_and_isolate(arguments: dict) -> str:
     repo_path = arguments.get("repo_path", ".")
     message = arguments.get("message")
     operation = arguments.get("operation", "manual")
+
+    # Stashing rewrites the working tree (the changes disappear until popped),
+    # so it follows the same operator opt-in as the other destructive tools.
+    if not destructive_operations_enabled():
+        return serialize_telemetry_payload(
+            {"stashed": False, "error": _DESTRUCTIVE_DISABLED_MESSAGE},
+            repo_path=repo_path,
+        )
 
     # Check if there are changes to stash
     status_cmd = ["git", "-C", repo_path, "status", "--porcelain"]
