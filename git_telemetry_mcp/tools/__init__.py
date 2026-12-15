@@ -1,6 +1,10 @@
 """Tools registry with annotations and output schemas for MCP tools/list and tools/call."""
 
-from git_telemetry_mcp.process import install_safe_subprocess, validate_repo_path
+from git_telemetry_mcp.process import (
+    RepoPathError,
+    install_safe_subprocess,
+    validate_repo_path,
+)
 from git_telemetry_mcp.schema import make_output_schema
 from git_telemetry_mcp.tools.active_context_pack import get_active_context_pack
 from git_telemetry_mcp.tools.compare_checkpoints import compare_workspace_checkpoints
@@ -36,7 +40,19 @@ def _tool_entry(
             raise TypeError("Invalid tool arguments: expected an object")
         checked = dict(arguments)
         checked["_repo_path_provided"] = "repo_path" in arguments
-        checked["repo_path"] = await validate_repo_path(checked.get("repo_path", "."))
+        if "repo_path" in arguments:
+            checked["repo_path"] = await validate_repo_path(arguments["repo_path"])
+        else:
+            try:
+                checked["repo_path"] = await validate_repo_path(".")
+            except RepoPathError as exc:
+                # Over HTTP the server's own directory is rarely the user's
+                # repository; say what the caller should send instead.
+                raise RepoPathError(
+                    str(exc),
+                    "repo_path was not given and the server's working directory is "
+                    "not a usable repository; pass the repository's absolute path",
+                ) from exc
         return await handler(checked)
 
     annotations = {
@@ -84,7 +100,10 @@ TOOLS_REGISTRY: dict[str, dict] = {
                 },
                 "repo_path": {
                     "type": "string",
-                    "description": "Path to git repository (default: cwd).",
+                    "description": (
+                        "Absolute path to the git repository. Defaults to the "
+                        "server's working directory, so pass it explicitly."
+                    ),
                 },
             },
             "required": ["since"],
@@ -113,11 +132,20 @@ TOOLS_REGISTRY: dict[str, dict] = {
             "properties": {
                 "repo_path": {
                     "type": "string",
-                    "description": "Path to git repository (default: cwd).",
+                    "description": (
+                        "Absolute path to the git repository. Defaults to the "
+                        "server's working directory, so pass it explicitly."
+                    ),
                 },
                 "include_diff": {
                     "type": "boolean",
                     "description": "Include full diff content (default: false).",
+                },
+                "exclude_patterns": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "maxItems": 50,
+                    "description": "Paths or globs to leave out of the diff.",
                 },
             },
         },
@@ -164,7 +192,10 @@ TOOLS_REGISTRY: dict[str, dict] = {
                 },
                 "repo_path": {
                     "type": "string",
-                    "description": "Path to git repository (default: cwd).",
+                    "description": (
+                        "Absolute path to the git repository. Defaults to the "
+                        "server's working directory, so pass it explicitly."
+                    ),
                 },
                 "shell_history_path": {
                     "type": "string",
@@ -211,7 +242,10 @@ TOOLS_REGISTRY: dict[str, dict] = {
                 },
                 "repo_path": {
                     "type": "string",
-                    "description": "Path to git repository (default: cwd).",
+                    "description": (
+                        "Absolute path to the git repository. Defaults to the "
+                        "server's working directory, so pass it explicitly."
+                    ),
                 },
                 "session": {
                     "type": ["string", "integer"],
@@ -244,7 +278,10 @@ TOOLS_REGISTRY: dict[str, dict] = {
             "properties": {
                 "repo_path": {
                     "type": "string",
-                    "description": "Path to git repository (default: cwd).",
+                    "description": (
+                        "Absolute path to the git repository. Defaults to the "
+                        "server's working directory, so pass it explicitly."
+                    ),
                 },
             },
         },
@@ -275,7 +312,10 @@ TOOLS_REGISTRY: dict[str, dict] = {
                 },
                 "repo_path": {
                     "type": "string",
-                    "description": "Path to git repository (default: cwd).",
+                    "description": (
+                        "Absolute path to the git repository. Defaults to the "
+                        "server's working directory, so pass it explicitly."
+                    ),
                 },
                 "max_commits": {
                     "type": "integer",
@@ -314,7 +354,10 @@ TOOLS_REGISTRY: dict[str, dict] = {
             "properties": {
                 "repo_path": {
                     "type": "string",
-                    "description": "Path to git repository (default: cwd).",
+                    "description": (
+                        "Absolute path to the git repository. Defaults to the "
+                        "server's working directory, so pass it explicitly."
+                    ),
                 },
             },
         },
@@ -361,11 +404,18 @@ TOOLS_REGISTRY: dict[str, dict] = {
                 },
                 "repo_path": {
                     "type": "string",
-                    "description": "Path to git repository (default: cwd).",
+                    "description": (
+                        "Absolute path to the git repository. Defaults to the "
+                        "server's working directory, so pass it explicitly."
+                    ),
                 },
                 "confirmation_id": {
                     "type": "string",
                     "description": "Confirmation ID from previous input_required response.",
+                },
+                "confirm": {
+                    "type": "boolean",
+                    "description": "Set to true together with confirmation_id to run the operation.",
                 },
             },
         },
@@ -400,11 +450,18 @@ TOOLS_REGISTRY: dict[str, dict] = {
                 },
                 "repo_path": {
                     "type": "string",
-                    "description": "Path to git repository (default: cwd).",
+                    "description": (
+                        "Absolute path to the git repository. Defaults to the "
+                        "server's working directory, so pass it explicitly."
+                    ),
                 },
                 "confirmation_id": {
                     "type": "string",
                     "description": "Confirmation ID from previous input_required response.",
+                },
+                "confirm": {
+                    "type": "boolean",
+                    "description": "Set to true together with confirmation_id to run the operation.",
                 },
             },
             "required": ["target"],
@@ -426,18 +483,26 @@ TOOLS_REGISTRY: dict[str, dict] = {
     "stash_and_isolate": _tool_entry(
         handler=stash_and_isolate,
         name="stash_and_isolate",
-        description="Automatically stashes uncommitted changes into a tagged checkpoint before risky operations.",
+        description=(
+            "Immediately stashes all uncommitted changes, untracked files included "
+            "(git stash push --include-untracked), as a tagged checkpoint before a "
+            "risky operation. 'operation' only labels the stash message. Returns the "
+            "command that restores the changes."
+        ),
         input_schema={
             "type": "object",
             "properties": {
                 "repo_path": {
                     "type": "string",
-                    "description": "Path to git repository (default: cwd).",
+                    "description": (
+                        "Absolute path to the git repository. Defaults to the "
+                        "server's working directory, so pass it explicitly."
+                    ),
                 },
                 "message": {"type": "string", "description": "Custom stash message."},
                 "operation": {
                     "type": "string",
-                    "description": "Name of operation triggering stash.",
+                    "description": "Label for the stash message, e.g. 'rebase'. Not a subcommand.",
                 },
             },
         },
@@ -467,7 +532,10 @@ TOOLS_REGISTRY: dict[str, dict] = {
             "properties": {
                 "repo_path": {
                     "type": "string",
-                    "description": "Path to git repository (default: cwd).",
+                    "description": (
+                        "Absolute path to the git repository. Defaults to the "
+                        "server's working directory, so pass it explicitly."
+                    ),
                 },
                 "days_inactive": {
                     "type": "integer",
@@ -509,7 +577,10 @@ TOOLS_REGISTRY: dict[str, dict] = {
             "properties": {
                 "repo_path": {
                     "type": "string",
-                    "description": "Path to git repository (default: cwd).",
+                    "description": (
+                        "Absolute path to the git repository. Defaults to the "
+                        "server's working directory, so pass it explicitly."
+                    ),
                 },
                 "execute": {
                     "type": "boolean",
@@ -553,7 +624,10 @@ TOOLS_REGISTRY: dict[str, dict] = {
                 },
                 "repo_path": {
                     "type": "string",
-                    "description": "Path to git repository (default: cwd).",
+                    "description": (
+                        "Absolute path to the git repository. Defaults to the "
+                        "server's working directory, so pass it explicitly."
+                    ),
                 },
                 "author": {
                     "type": "string",
@@ -608,7 +682,10 @@ TOOLS_REGISTRY: dict[str, dict] = {
                 },
                 "repo_path": {
                     "type": "string",
-                    "description": "Path to git repository (default: cwd).",
+                    "description": (
+                        "Absolute path to the git repository. Defaults to the "
+                        "server's working directory, so pass it explicitly."
+                    ),
                 },
             },
         },
@@ -645,7 +722,10 @@ TOOLS_REGISTRY: dict[str, dict] = {
                 },
                 "repo_path": {
                     "type": "string",
-                    "description": "Path to git repository (default: cwd).",
+                    "description": (
+                        "Absolute path to the git repository. Defaults to the "
+                        "server's working directory, so pass it explicitly."
+                    ),
                 },
                 "granularity": {
                     "type": "string",
@@ -691,7 +771,10 @@ TOOLS_REGISTRY: dict[str, dict] = {
                 "ref2": {"type": "string", "description": "Second reference point."},
                 "repo_path": {
                     "type": "string",
-                    "description": "Path to git repository (default: cwd).",
+                    "description": (
+                        "Absolute path to the git repository. Defaults to the "
+                        "server's working directory, so pass it explicitly."
+                    ),
                 },
                 "include_diff_content": {
                     "type": "boolean",

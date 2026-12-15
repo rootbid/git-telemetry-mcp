@@ -7,7 +7,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from git_telemetry_mcp.schema import serialize_telemetry_payload
-from git_telemetry_mcp.temporal import resolve_time_bounds
+from git_telemetry_mcp.temporal import range_warning, resolve_time_bounds
 
 DEFAULT_MAX_HISTORY_BYTES = 1_000_000
 MAX_HISTORY_BYTES = DEFAULT_MAX_HISTORY_BYTES
@@ -262,7 +262,7 @@ async def dev_activity(arguments: dict) -> str:
             )
 
     result: dict[str, object] = {
-        "range": {"since": since, "until": until},
+        "range": {"since": since, "until": until, **range_warning(resolved)},
         "shell_commands": shell_commands[-50:],  # cap to avoid huge payloads
         "git_events": git_events,
         "summary": (

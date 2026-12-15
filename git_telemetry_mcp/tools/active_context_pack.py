@@ -3,6 +3,7 @@
 import asyncio
 import os
 
+from git_telemetry_mcp.porcelain import parse_porcelain_v2
 from git_telemetry_mcp.schema import serialize_telemetry_payload
 
 
@@ -11,7 +12,7 @@ async def get_active_context_pack(arguments: dict) -> str:
 
     branch_cmd = ["git", "-C", repo_path, "branch", "--show-current"]
     log_cmd = ["git", "-C", repo_path, "log", "-5", "--format=%h %s (%cr)"]
-    status_cmd = ["git", "-C", repo_path, "status", "--porcelain=v2"]
+    status_cmd = ["git", "-C", repo_path, "status", "--porcelain=v2", "--branch"]
     remote_cmd = ["git", "-C", repo_path, "remote", "-v"]
     upstream_cmd = ["git", "-C", repo_path, "log", "@{u}..HEAD", "--oneline"]
     # Merge/rebase state checks are independent too; run all seven at once.
@@ -70,11 +71,16 @@ async def get_active_context_pack(arguments: dict) -> str:
     in_merge = procs[5].returncode == 0
 
     # Parse modified files from status
-    modified_files = []
-    for line in status_out.decode().strip().splitlines():
-        if line and not line.startswith("#"):
-            parts = line.split()
-            modified_files.append(parts[-1])
+    status_text = status_out.decode(errors="replace")
+    modified_files = [entry.path for entry in parse_porcelain_v2(status_text)]
+    head_oid = next(
+        (
+            line.split(" ", 2)[2]
+            for line in status_text.splitlines()
+            if line.startswith("# branch.oid ")
+        ),
+        "",
+    )
 
     in_rebase = any(
         os.path.isdir(path)
@@ -83,6 +89,8 @@ async def get_active_context_pack(arguments: dict) -> str:
     )
 
     branch = branch_out.decode().strip()
+    detached = not branch and head_oid not in ("", "(initial)")
+    where = f"detached HEAD at {head_oid[:7]}" if detached else f"'{branch}'"
     result = {
         "branch": branch,
         "recent_commits": log_out.decode().strip().splitlines(),
@@ -92,9 +100,10 @@ async def get_active_context_pack(arguments: dict) -> str:
         "state": {
             "in_merge": in_merge,
             "in_rebase": in_rebase,
+            "detached_head": detached,
         },
         "summary": (
-            f"On '{branch}' with {len(modified_files)} modified files, "
+            f"On {where} with {len(modified_files)} modified files, "
             f"{len(upstream_out.decode().strip().splitlines())} unpushed commits"
         ),
     }

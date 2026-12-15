@@ -38,6 +38,8 @@ class SafeProcess:
         self._process = process
         self._timeout = timeout
         self._max_output = max(1, max_output)
+        # Set when stdout exceeded the output budget and was cut short.
+        self.truncated = False
 
     @property
     def returncode(self) -> int | None:
@@ -83,6 +85,8 @@ class SafeProcess:
             kept = bytearray()
             while chunk := await stream.read(65_536):
                 room = self._max_output - len(kept)
+                if room < len(chunk) and stream is process.stdout:
+                    self.truncated = True
                 if room > 0:
                     kept += chunk[:room]
             return bytes(kept)
@@ -346,22 +350,51 @@ async def verify_commit(repo_path: str | os.PathLike[str], revision: str) -> boo
     return result.returncode == 0
 
 
+_OUTSIDE_ROOTS = "outside GIT_TELEMETRY_ALLOWED_ROOTS"
+
+
+class RepoPathError(ValueError):
+    """A rejected repo_path. ``reason`` never contains the caller's path."""
+
+    def __init__(self, message: str, reason: str) -> None:
+        super().__init__(message)
+        self.reason = reason
+
+
 async def validate_repo_path(repo_path: Any) -> str:
     """Resolve and validate an existing Git worktree under optional allow roots."""
     if not isinstance(repo_path, (str, os.PathLike)) or not str(repo_path).strip():
-        raise ValueError(
-            "Invalid repo_path: expected a non-empty path to a Git worktree"
+        raise RepoPathError(
+            "Invalid repo_path: expected a non-empty path to a Git worktree",
+            "expected a non-empty path to a Git worktree",
         )
+    roots = _allowed_roots()
+    if roots is not None:
+        # Check the roots before existence, so callers cannot probe which
+        # paths exist outside them from the different error reasons.
+        try:
+            candidate = Path(repo_path).expanduser().resolve(strict=False)
+        except (OSError, RuntimeError, TypeError, ValueError):
+            candidate = None
+        if candidate is None or not _inside_roots(candidate, roots):
+            raise RepoPathError(
+                f"Invalid repo_path {repo_path!r}: outside allowed roots", _OUTSIDE_ROOTS
+            )
     try:
         canonical = Path(repo_path).expanduser().resolve(strict=True)
     except (OSError, RuntimeError, TypeError) as exc:
-        raise ValueError(f"Invalid repo_path {repo_path!r}: {exc}") from exc
+        raise RepoPathError(
+            f"Invalid repo_path {repo_path!r}: {exc}", "path does not exist"
+        ) from exc
     if not canonical.is_dir():
-        raise ValueError(f"Invalid repo_path {repo_path!r}: not a directory")
+        raise RepoPathError(
+            f"Invalid repo_path {repo_path!r}: not a directory", "not a directory"
+        )
 
-    roots = _allowed_roots()
     if roots is not None and not _inside_roots(canonical, roots):
-        raise ValueError(f"Invalid repo_path {repo_path!r}: outside allowed roots")
+        raise RepoPathError(
+            f"Invalid repo_path {repo_path!r}: outside allowed roots", _OUTSIDE_ROOTS
+        )
 
     result = await run_git(
         canonical,
@@ -378,8 +411,9 @@ async def validate_repo_path(repo_path: Any) -> str:
     if result.returncode != 0 or not lines or lines[0].strip().lower() != "true":
         detail = result.stderr.decode(errors="replace").strip()
         suffix = f" ({detail})" if detail else ""
-        raise ValueError(
-            f"Invalid repo_path {repo_path!r}: not an existing Git worktree{suffix}"
+        raise RepoPathError(
+            f"Invalid repo_path {repo_path!r}: not an existing Git worktree{suffix}",
+            "not a Git worktree",
         )
     if roots is not None:
         # The path itself may sit inside an allowed root while Git operates on
@@ -388,17 +422,22 @@ async def validate_repo_path(repo_path: Any) -> str:
         # must also be inside the allowed roots.
         locations = [line.strip() for line in lines[1:] if line.strip()]
         if len(locations) != 3:
-            raise ValueError(f"Invalid repo_path {repo_path!r}: outside allowed roots")
+            raise RepoPathError(
+                f"Invalid repo_path {repo_path!r}: outside allowed roots",
+                _OUTSIDE_ROOTS,
+            )
         for location in locations:
             try:
                 resolved = Path(location).resolve(strict=True)
             except (OSError, RuntimeError):
-                raise ValueError(
-                    f"Invalid repo_path {repo_path!r}: outside allowed roots"
+                raise RepoPathError(
+                    f"Invalid repo_path {repo_path!r}: outside allowed roots",
+                    _OUTSIDE_ROOTS,
                 ) from None
             if not _inside_roots(resolved, roots):
-                raise ValueError(
-                    f"Invalid repo_path {repo_path!r}: outside allowed roots"
+                raise RepoPathError(
+                    f"Invalid repo_path {repo_path!r}: outside allowed roots",
+                    _OUTSIDE_ROOTS,
                 )
     return str(canonical)
 
@@ -414,6 +453,7 @@ __all__ = [
     "DEFAULT_TIMEOUT_SECONDS",
     "MAX_OUTPUT_BYTES",
     "CommandResult",
+    "RepoPathError",
     "SafeProcess",
     "SafeProcessTimeout",
     "install_safe_subprocess",

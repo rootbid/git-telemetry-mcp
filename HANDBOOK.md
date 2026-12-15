@@ -136,7 +136,7 @@ export GIT_TELEMETRY_EXCLUDE_PATTERNS="COMPANY_TOKEN_[A-Z0-9]+,INTERNAL_KEY_.*"
 | `GIT_TELEMETRY_ALLOWED_HOSTS` | unset | Extra comma-separated `Host` names accepted in unauthenticated mode (DNS-rebinding protection). |
 | `GIT_TELEMETRY_ALLOWED_ORIGINS` | unset | Comma-separated browser origins to accept; by default only localhost origins. |
 | `GIT_TELEMETRY_ALLOWED_ROOTS` | unset | Path-separated roots. The repository path, worktree top level, git directory, and common directory must all lie inside one. |
-| `GIT_TELEMETRY_ENABLE_DESTRUCTIVE` | unset | Set to `1` to allow `safe_git_reset` and forced `safe_git_checkout`. |
+| `GIT_TELEMETRY_ENABLE_DESTRUCTIVE` | unset | Set to `1` to allow `safe_git_reset`, forced `safe_git_checkout` and `stash_and_isolate`. |
 | `GIT_TELEMETRY_MAX_CONCURRENT_REQUESTS` | `8` | Concurrent `tools/call`, `resources/read`, and `prompts/get` executions; excess requests wait. Bounds concurrent Git subprocesses. |
 | `GIT_TELEMETRY_MAX_REQUEST_BYTES` | `1000000` | Request body limit, enforced while streaming (including chunked bodies). |
 | `GIT_TELEMETRY_GIT_TIMEOUT_SECONDS` | `15` | Per-subprocess deadline. |
@@ -178,7 +178,7 @@ Each tool in `tools/list` contains explicit annotations indicating its operation
 
 ## 6. Interactive Confirmation Flow (`input_required`)
 
-Destructive operations (`safe_git_reset`, `safe_git_checkout` with `force: true`) are **disabled unless the server operator sets `GIT_TELEMETRY_ENABLE_DESTRUCTIVE=1`**. When disabled they return an error without running Git. When enabled they implement a two-round-trip confirmation flow:
+Destructive operations (`safe_git_reset`, `safe_git_checkout` with `force: true`, `stash_and_isolate`) are **disabled unless the server operator sets `GIT_TELEMETRY_ENABLE_DESTRUCTIVE=1`**. When disabled they return an error without running Git. When enabled they implement a two-round-trip confirmation flow:
 
 1. **Initial Call:** Tool previews affected files/commits, generates a random `confirmation_id`, and returns `resultType: "input_required"`.
 2. **User Confirmation:** Client sends a second call providing `confirmation_id` and `confirm: true`. The operation executes and returns the final `telemetry_payload`.
@@ -377,7 +377,7 @@ Safely switches branches or checks out commits. Without `force`, Git refuses to 
   | `confirmation_id` | string | No | Confirmation token |
 
 #### `stash_and_isolate`
-Stashes uncommitted changes (including untracked files) into a named isolation checkpoint before executing risky commands.
+Stashes uncommitted changes (including untracked files) into a named isolation checkpoint before executing risky commands. **Disabled unless the server operator sets `GIT_TELEMETRY_ENABLE_DESTRUCTIVE=1`**; otherwise it returns an error without running Git.
 
 - **Annotations:** `readOnlyHint: false`, `destructiveHint: true`, `idempotentHint: false` (it removes changes from the working tree; they remain recoverable with `git stash pop`)
 - **Arguments:**

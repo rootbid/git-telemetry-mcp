@@ -5,7 +5,83 @@ identifier so the history remains auditable against Git.
 
 ## [Unreleased]
 
-No changes yet.
+### Fixes
+
+- `stash_and_isolate` rewrote the working tree without the
+  `GIT_TELEMETRY_ENABLE_DESTRUCTIVE` opt-in that `safe_git_reset` and
+  `safe_git_checkout` require, although it is annotated `destructiveHint`.
+  It now returns the same disabled-by-default error unless an operator sets
+  the variable.
+- `initialize` now answers with the client's protocol version when the server
+  supports it (2025-03-26 through 2026-07-28), and later responses echo the
+  client's `MCP-Protocol-Version` header. Previously the server always
+  answered 2026-07-28, and Claude Code, which asks for 2025-11-25, refused to
+  connect.
+- Confirmation prompts from `safe_git_reset` and `safe_git_checkout` now put
+  the confirmation id and the `confirm=true` instruction in the text content,
+  and both tools declare `confirm` in their input schema. Clients that predate
+  `input_required` results only show the text.
+- Secret scrubbing covers credential names with any prefix: `PGPASSWORD`,
+  `MYSQL_PWD`, `STRIPE_SECRET_KEY`, `DJANGO_SECRET_KEY`, and `OPENAI_API_KEY`
+  with a value in no known token format all leaked through `dev_activity`.
+- The `telemetry://history/standup` resource lists each commit once. It
+  previously repeated a commit for its HEAD and branch reflog entries and its
+  branch tip.
+- A rejected `repo_path` now reports why (outside
+  `GIT_TELEMETRY_ALLOWED_ROOTS`, not a Git worktree, not a directory, path does
+  not exist) instead of "Tool execution failed". The path itself is not echoed,
+  and with `GIT_TELEMETRY_ALLOWED_ROOTS` set, any path outside the roots gets
+  the same reason whether or not it exists.
+- Secret scrubbing ran in quadratic time on long runs of letters or digits.
+  A single commit with a 200 KB message kept the server busy for over 12
+  minutes, and because scrubbing runs on the event loop, every other client
+  waited too. Three patterns (URL credentials, e-mail addresses, and the
+  scheme part of URLs) now start only at the beginning of a run and have
+  bounded lengths; the same call takes under 3 seconds.
+- Paths with spaces or non-ASCII characters were truncated or C-quoted in
+  `get_active_context_pack` and `working_dir_delta` (`données/ünïcödé file.txt`
+  came back as `file.txt"`). Porcelain v2 status is now parsed by field
+  count and Git's C-quoted paths are decoded; names that are not valid UTF-8
+  are decoded with replacement characters rather than failing.
+- `working_dir_delta` ignored unmerged (conflicted) files. They are listed
+  under `unmerged` and counted in the summary.
+- On a detached HEAD (mid-rebase, bisect, CI checkouts),
+  `get_active_context_pack` said `On ''`. It now says
+  `On detached HEAD at <sha>` and sets `state.detached_head`.
+  `conflict_prelim_check` failed there with a misleading "must not start with
+  '-'" error; it now checks `HEAD` against the target.
+- Time ranges that could not be parsed (`banana`, `9999.years.ago`) silently
+  became "the last hour". The result's `range` now carries a `warning`
+  saying so. `today`, `yesterday`, `this week` and `last week` are now
+  understood instead of falling back.
+- `stash_and_isolate` now says in its description that it stashes
+  immediately, and that `operation` is only a label.
+- `trace_file_evolution` blame summaries were wrong for large files.
+  `git blame --line-porcelain` repeats every header for every line, so on
+  `kernel/sched/core.c` in the Linux repository (11,428 lines, 5 MB of
+  output) the 1 MB output limit cut it off and the summary counted 796 lines
+  for the top author instead of 3,571, ranking the wrong person second. Blame
+  now uses `--incremental`, and if blame times out (MAINTAINERS: 60 s) or
+  still overruns the limit, the commit history is returned with a
+  `blame_note` instead of failing the whole tool.
+- A git command that hit `GIT_TELEMETRY_GIT_TIMEOUT_SECONDS` produced "Tool
+  execution failed"; it now says that the time limit was reached.
+- Tag, branch and commit names work as time anchors (`since=v7.4-rc7`).
+  Only `HEAD~N` worked before; other names fell back to the last hour.
+  Revision ranges (`a..b`) are not accepted as anchors.
+- Invalid tool arguments are explained by name: missing required arguments,
+  wrong types, enum values, and unknown arguments together with the expected
+  ones. Values are never echoed, and argument names are echoed only when they
+  look like identifiers and contain no secret. Unknown arguments are now
+  rejected instead of ignored; `working_dir_delta` declares the
+  `exclude_patterns` argument it already read, which also no longer emits a
+  stray `--` pathspec per pattern. Claude Code guessed `base`/`head` for `conflict_prelim_check` and,
+  told only "Invalid tool arguments", gave up on the tools.
+- Calling a tool without `repo_path` when the server's own directory is not a
+  usable repository now says to pass the repository's absolute path, and every
+  `repo_path` description says so. With this, Claude Code retries with
+  `repo_path` itself; a merge question went from 54 s and nine shell commands
+  to 18 s through `conflict_prelim_check`.
 
 ## [0.2.1] — 2026-12-14
 

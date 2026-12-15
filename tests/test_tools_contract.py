@@ -150,7 +150,9 @@ async def test_tools_call_rejects_schema_invalid_arguments_before_handler(monkey
         }
     )
     assert response["error"]["code"] == -32602
-    assert response["error"]["message"] == "Invalid tool arguments"
+    assert response["error"]["message"] == (
+        "Invalid tool arguments: argument 'since' must be of type string"
+    )
     assert called is False
 
 

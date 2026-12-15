@@ -4,7 +4,11 @@ import re
 from datetime import UTC, datetime, timedelta
 
 from git_telemetry_mcp.schema import serialize_telemetry_payload
-from git_telemetry_mcp.temporal import GitTemporalProvider, resolve_time_bounds
+from git_telemetry_mcp.temporal import (
+    GitTemporalProvider,
+    range_warning,
+    resolve_time_bounds,
+)
 
 
 def _parse_reflog_entry(entry_line: str) -> dict:
@@ -126,6 +130,7 @@ async def git_timeline(arguments: dict) -> str:
             "resolved_from": resolved["resolved_from"],
             "confidence": resolved["confidence"],
             "anchor": resolved.get("anchor"),
+            **range_warning(resolved),
         },
         "reflog": reflog_entries,
         "commits": commits,

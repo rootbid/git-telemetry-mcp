@@ -41,7 +41,7 @@ async def test_in_rebase_detected_when_server_cwd_is_elsewhere(
 async def test_in_rebase_false_for_clean_repo(temp_git_repo, tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     data = _data(await get_active_context_pack({"repo_path": str(temp_git_repo)}))
-    assert data["state"] == {"in_merge": False, "in_rebase": False}
+    assert data["state"] == {"in_merge": False, "in_rebase": False, "detached_head": False}
 
 
 @pytest.mark.asyncio

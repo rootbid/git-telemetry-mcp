@@ -24,7 +24,8 @@ DEFAULT_SECRET_PATTERNS: list[str] = [
     r"(?i)authorization\s*:\s*(?:Bearer|Basic|Digest|HOBA|Mutual|AWS4-HMAC-SHA256)\s+[A-Za-z0-9._\-~+/=]+",
     # URLs with embedded credentials (e.g. https://user:pass@host). The
     # password may contain "/", so it runs to the last "@" before whitespace.
-    r"(?i)[a-z0-9+\-.]+://[^:\s/@]+:[^@\s]+@[^\s/]+",
+    # Bounded repeats keep matching linear on long runs of scheme characters.
+    r"(?i)[a-z][a-z0-9+\-.]{0,31}://[^:\s/@]{1,1024}:[^@\s]{1,2048}@[^\s/]+",
     # Token-only userinfo (e.g. https://<token>@github.com); the length floor
     # keeps ordinary usernames such as git@ readable.
     r"(?i)\bhttps?://[^\s/@:]{16,}@[^\s/]+",
@@ -68,9 +69,11 @@ DEFAULT_SECRET_PATTERNS: list[str] = [
     r"(?<![A-Za-z0-9])azdpat_[A-Za-z0-9]{20,}(?![A-Za-z0-9])",
     r"(?<![A-Za-z0-9])(?:azdo|azure[_-]?devops)[_-]?(?:pat|token)[_-]?[A-Za-z0-9]{20,84}(?![A-Za-z0-9])",
     r"(?i)(?:account[_-]?key|shared[_-]?access[_-]?signature)\s*=\s*['\"]?[^;\s'\"]+['\"]?",
+    # Credential-named assignments. The name may carry any prefix, so
+    # OPENAI_API_KEY, STRIPE_SECRET_KEY and PGPASSWORD are covered too.
     # Quoted credential values may contain spaces; redact the whole quoted value.
-    r"(?i)(?<![a-z0-9_-])['\"]?(?:api[_-]?key|apikey|(?:[a-z0-9]+[_-])*(?:token|tokens|secret|secrets|password|passwd|passphrase|credential|credentials|pat)|auth(?:entication)?[_-]?token|access[_-]?token|refresh[_-]?token|id[_-]?token|bearer[_-]?token|client[_-]?secret|private[_-]?key|encryption[_-]?key|signing[_-]?key|webhook[_-]?secret|azure[_-]?devops[_-]?(?:pat|token))['\"]?\s*[:=]\s*(?:\"[^\"\n]*\"|'[^'\n]*')",
-    r"(?i)(?<![a-z0-9_-])['\"]?(?:api[_-]?key|apikey|(?:[a-z0-9]+[_-])*(?:token|tokens|secret|secrets|password|passwd|passphrase|credential|credentials|pat)|auth(?:entication)?[_-]?token|access[_-]?token|refresh[_-]?token|id[_-]?token|bearer[_-]?token|client[_-]?secret|private[_-]?key|encryption[_-]?key|signing[_-]?key|webhook[_-]?secret|azure[_-]?devops[_-]?(?:pat|token))['\"]?\s*[:=]\s*['\"]?[^\s'\",}{\]]+['\"]?",
+    r"(?i)(?<![a-z0-9_-])['\"]?(?:[a-z0-9]+[_-])*(?:api[_-]?key|apikey|secret[_-]?key|access[_-]?key|[a-z0-9]*pass(?:word|wd)|[a-z]*sql[_-]?pwd|token|tokens|secret|secrets|passphrase|credential|credentials|pat|auth(?:entication)?[_-]?token|access[_-]?token|refresh[_-]?token|id[_-]?token|bearer[_-]?token|client[_-]?secret|private[_-]?key|encryption[_-]?key|signing[_-]?key|webhook[_-]?secret|azure[_-]?devops[_-]?(?:pat|token))['\"]?\s*[:=]\s*(?:\"[^\"\n]*\"|'[^'\n]*')",
+    r"(?i)(?<![a-z0-9_-])['\"]?(?:[a-z0-9]+[_-])*(?:api[_-]?key|apikey|secret[_-]?key|access[_-]?key|[a-z0-9]*pass(?:word|wd)|[a-z]*sql[_-]?pwd|token|tokens|secret|secrets|passphrase|credential|credentials|pat|auth(?:entication)?[_-]?token|access[_-]?token|refresh[_-]?token|id[_-]?token|bearer[_-]?token|client[_-]?secret|private[_-]?key|encryption[_-]?key|signing[_-]?key|webhook[_-]?secret|azure[_-]?devops[_-]?(?:pat|token))['\"]?\s*[:=]\s*['\"]?[^\s'\",}{\]]+['\"]?",
     # TOKEN=secret is still a credential and must not leak.  Quotes around
     # JSON/YAML keys and values are consumed as part of the redacted span.
     # JWT tokens (three base64url segments separated by dots)
@@ -81,7 +84,7 @@ DEFAULT_SECRET_PATTERNS: list[str] = [
 # default: secret redaction only.  These patterns are deliberately narrower
 # than a catch-all path/email expression to avoid changing normal telemetry.
 PII_PATTERNS: tuple[str, ...] = (
-    r"(?i)\b[\w.!#$%&'*+/=?^`{|}~-]+@(?:[a-z0-9-]+\.)+[a-z]{2,}\b",
+    r"(?i)(?<![\w.!#$%&'*+/=?^`{|}~-])[\w.!#$%&'*+/=?^`{|}~-]{1,256}@(?:[a-z0-9-]{1,63}\.)+[a-z]{2,}\b",
     r"(?<!\w)(?:\+?\d[\d(). -]{7,}\d)(?!\w)",
     r"(?<!\w)(?:\d{1,3}\.){3}\d{1,3}(?!\w)",
 )
@@ -114,7 +117,7 @@ def _scoped_pattern(raw_pattern: str) -> str:
     match = re.match(r"^\(\?([aiLmsux]+)\)", raw_pattern)
     if match is None:
         return f"(?:{raw_pattern})"
-    return f"(?{match.group(1)}:{raw_pattern[match.end():]})"
+    return f"(?{match.group(1)}:{raw_pattern[match.end() :]})"
 
 
 @lru_cache(maxsize=_PATTERN_CACHE_SIZE)

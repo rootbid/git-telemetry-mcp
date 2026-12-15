@@ -13,7 +13,7 @@ import re
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from git_telemetry_mcp.process import safe_create_subprocess_exec
+from git_telemetry_mcp.process import is_safe_git_argument, safe_create_subprocess_exec
 
 __all__ = [
     "GitTemporalProvider",
@@ -109,6 +109,9 @@ _GIT_NATIVE_UNIT_SECONDS = {
     "years": 365 * 86400,
 }
 _REVISION_RE = re.compile(r"^(HEAD(?:~[1-9][0-9]*|\^[1-9][0-9]*)?)$")
+# Tag, branch or commit names usable as "since <ref>" anchors: no spaces, and
+# none of the characters Git uses for revision ranges or reflog selectors.
+_REF_RE = re.compile(r"(?!.*\.\.)[A-Za-z0-9][A-Za-z0-9._/+-]{0,199}")
 
 
 def parse_relative_duration(text: str) -> float | None:
@@ -235,6 +238,20 @@ def _parse_git_native_duration(text: str) -> float | None:
     if count > _MAX_DURATION_SECONDS // seconds:
         return None
     return count * seconds
+
+
+def _parse_rev_list_timestamp(raw: bytes) -> tuple[str, str] | None:
+    line = raw.decode(errors="replace").strip().splitlines()
+    if not line:
+        return None
+    parts = line[0].split()
+    if len(parts) < 2:
+        return None
+    try:
+        timestamp = datetime.fromtimestamp(int(parts[0]), tz=UTC)
+    except (TypeError, ValueError, OSError):
+        return None
+    return _iso(timestamp), parts[1][:12]
 
 
 async def _run_git(repo_path: str, *args: str) -> bytes:
@@ -415,17 +432,17 @@ class GitTemporalProvider:
         if not _REVISION_RE.fullmatch(revision):
             return None
         raw = await _run_git(self.repo_path, "rev-list", "--timestamp", "-n", "1", revision)
-        line = raw.decode(errors="replace").strip().splitlines()
-        if not line:
+        return _parse_rev_list_timestamp(raw)
+
+    async def ref_timestamp(self, ref: str) -> tuple[str, str] | None:
+        """Resolve a tag, branch or commit id to its commit timestamp."""
+        if not _REF_RE.fullmatch(ref) or not is_safe_git_argument(ref):
             return None
-        parts = line[0].split()
-        if len(parts) < 2:
-            return None
-        try:
-            timestamp = datetime.fromtimestamp(int(parts[0]), tz=UTC)
-        except (TypeError, ValueError, OSError):
-            return None
-        return _iso(timestamp), parts[1][:12]
+        raw = await _run_git(
+            self.repo_path,
+            "rev-list", "--timestamp", "-n", "1", "--end-of-options", f"{ref}^{{commit}}", "--",
+        )
+        return _parse_rev_list_timestamp(raw)
 
     async def ordinal(self, count: int, action: str) -> dict[str, Any] | None:
         events = await self.events()
@@ -449,6 +466,14 @@ async def _resolve_ordinal(
     return await (provider or GitTemporalProvider(repo_path)).ordinal(count, action)
 
 
+_FALLBACK_WARNINGS = {
+    "fallback": "Could not interpret {original!r}; showing the last hour instead.",
+    "reflog_ordinal_unresolved": (
+        "History has fewer events than {original!r} asks for; showing the last hour instead."
+    ),
+}
+
+
 def _result(
     since: str,
     until: str,
@@ -457,7 +482,7 @@ def _result(
     original: str,
     anchor: str | None = None,
 ) -> dict[str, Any]:
-    return {
+    result = {
         "since": since,
         "until": until,
         "resolved_from": resolved_from,
@@ -465,6 +490,35 @@ def _result(
         "original": original,
         "anchor": anchor,
     }
+    template = _FALLBACK_WARNINGS.get(resolved_from)
+    if template:
+        result["warning"] = template.format(original=str(original)[:80])
+    return result
+
+
+def range_warning(resolved: dict[str, Any]) -> dict[str, str]:
+    """``{"warning": ...}`` when a range fell back to a default window, else ``{}``.
+
+    Tools splice this into their ``range`` output so an assistant cannot read
+    "0 commits in the last hour" as the answer to a request it misunderstood.
+    """
+    warning = resolved.get("warning")
+    return {"warning": warning} if isinstance(warning, str) else {}
+
+
+def parse_calendar_phrase(text: str, now: datetime) -> tuple[datetime, datetime] | None:
+    """Whole local days and weeks: today, yesterday, this week, last week."""
+    normalized = " ".join(text.strip().lower().split()) if isinstance(text, str) else ""
+    local = now.astimezone()
+    midnight = local.replace(hour=0, minute=0, second=0, microsecond=0)
+    monday = midnight - timedelta(days=midnight.weekday())
+    windows = {
+        "today": (midnight, local),
+        "yesterday": (midnight - timedelta(days=1), midnight),
+        "this week": (monday, local),
+        "last week": (monday - timedelta(days=7), monday),
+    }
+    return windows.get(normalized)
 
 
 async def resolve_time_range(
@@ -522,9 +576,18 @@ async def resolve_time_range(
     if seconds is not None:
         return _result(_iso(now - timedelta(seconds=seconds)), now_iso, resolved_from, 1.0, expr)
 
+    calendar = parse_calendar_phrase(lower, now)
+    if calendar:
+        return _result(_iso(calendar[0]), _iso(calendar[1]), "calendar", 0.9, expr)
+
     colloquial = parse_colloquial(lower, now)
     if colloquial:
         return _result(_iso(colloquial[0]), _iso(colloquial[1]), "colloquial", 0.6, expr)
+
+    ref = await revision_provider.ref_timestamp(text)
+    if ref:
+        timestamp, anchor = ref
+        return _result(timestamp, now_iso, "git_ref", 0.95, expr, anchor)
 
     return _result(_iso(now - timedelta(hours=1)), now_iso, "fallback", 0.3, expr)
 
@@ -555,4 +618,6 @@ async def resolve_time_bounds(
     )
     resolved["until"] = upper_resolved["since"]
     resolved["confidence"] = min(resolved["confidence"], upper_resolved["confidence"])
+    if "warning" in upper_resolved and "warning" not in resolved:
+        resolved["warning"] = upper_resolved["warning"].replace("Could not", "Upper bound: could not", 1)
     return resolved

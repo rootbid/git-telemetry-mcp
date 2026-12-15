@@ -112,7 +112,17 @@ def _input_required(warning: str, token: str) -> dict[str, Any]:
     # dispatcher, so scrub both the warning and nested values here explicitly.
     response = {
         "resultType": "input_required",
-        "content": [{"type": "text", "text": warning}],
+        # Clients that predate input_required results only show the text, so
+        # it must carry everything needed to confirm.
+        "content": [
+            {
+                "type": "text",
+                "text": (
+                    f"{warning}\n\nTo proceed, call this tool again with "
+                    f'confirmation_id="{token}" and confirm=true.'
+                ),
+            }
+        ],
         "inputSchema": {
             "type": "object",
             "properties": {
