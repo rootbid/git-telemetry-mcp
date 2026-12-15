@@ -38,6 +38,8 @@ class SafeProcess:
         self._process = process
         self._timeout = timeout
         self._max_output = max(1, max_output)
+        # Set when stdout exceeded the output budget and was cut short.
+        self.truncated = False
 
     @property
     def returncode(self) -> int | None:
@@ -83,6 +85,8 @@ class SafeProcess:
             kept = bytearray()
             while chunk := await stream.read(65_536):
                 room = self._max_output - len(kept)
+                if room < len(chunk) and stream is process.stdout:
+                    self.truncated = True
                 if room > 0:
                     kept += chunk[:room]
             return bytes(kept)

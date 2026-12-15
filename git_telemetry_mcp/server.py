@@ -20,7 +20,12 @@ from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 
 from git_telemetry_mcp.privacy import scrub_data, scrub_text
-from git_telemetry_mcp.process import RepoPathError, run_git, validate_repo_path
+from git_telemetry_mcp.process import (
+    RepoPathError,
+    SafeProcessTimeout,
+    run_git,
+    validate_repo_path,
+)
 from git_telemetry_mcp.schema import serialize_telemetry_payload
 from git_telemetry_mcp.temporal import resolve_time_range
 from git_telemetry_mcp.tools import TOOLS_REGISTRY
@@ -583,6 +588,19 @@ async def _handle_tools_call(params: dict) -> dict:
     except RepoPathError as exc:
         return {
             "content": [{"type": "text", "text": f"Invalid repo_path: {exc.reason}"}],
+            "isError": True,
+        }
+    except SafeProcessTimeout:
+        return {
+            "content": [
+                {
+                    "type": "text",
+                    "text": (
+                        "A git command exceeded the time limit "
+                        "(GIT_TELEMETRY_GIT_TIMEOUT_SECONDS). Try a narrower request."
+                    ),
+                }
+            ],
             "isError": True,
         }
     except Exception:  # noqa: BLE001 — transport boundary must contain tool failures

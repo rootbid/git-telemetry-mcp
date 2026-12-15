@@ -10,6 +10,7 @@ from starlette.requests import Request
 
 from git_telemetry_mcp.porcelain import parse_porcelain_v2
 from git_telemetry_mcp.privacy import scrub_text
+from git_telemetry_mcp.process import SafeProcessTimeout
 from git_telemetry_mcp.server import (
     MCP_PROTOCOL_VERSION,
     _handle_resources_read,
@@ -18,9 +19,10 @@ from git_telemetry_mcp.server import (
     mcp_post,
 )
 from git_telemetry_mcp.temporal import resolve_time_range
-from git_telemetry_mcp.tools import TOOLS_REGISTRY
+from git_telemetry_mcp.tools import TOOLS_REGISTRY, file_evolution
 from git_telemetry_mcp.tools.active_context_pack import get_active_context_pack
 from git_telemetry_mcp.tools.conflict_check import conflict_prelim_check
+from git_telemetry_mcp.tools.file_evolution import _summarize_incremental_blame
 from git_telemetry_mcp.tools.git_timeline import git_timeline
 from git_telemetry_mcp.tools.safe_operations import safe_git_reset
 from git_telemetry_mcp.tools.working_dir_delta import working_dir_delta
@@ -355,3 +357,110 @@ def test_stash_tool_says_it_stashes_immediately():
     definition = TOOLS_REGISTRY["stash_and_isolate"]["definition"]
     assert definition["description"].startswith("Immediately stashes")
     assert "Not a subcommand" in definition["inputSchema"]["properties"]["operation"]["description"]
+
+
+# --- Third round: the Linux kernel repository ---
+
+
+def _commit_as(repo: Path, author: str, path: str, text: str) -> None:
+    (repo / path).write_text(text)
+    _git(repo, "add", path)
+    _git(repo, "-c", f"user.name={author}", "commit", "-qm", f"edit by {author}")
+
+
+@pytest.fixture
+def repo_with_long_file(temp_git_repo):
+    _commit_as(temp_git_repo, "Ada", "big.c", "".join(f"line {i}\n" for i in range(200)))
+    lines = (temp_git_repo / "big.c").read_text().splitlines(keepends=True)
+    lines[150:] = [f"rewritten {i}\n" for i in range(150, 200)]
+    _commit_as(temp_git_repo, "Grace", "big.c", "".join(lines))
+    return temp_git_repo
+
+
+@pytest.mark.asyncio
+async def test_blame_summary_counts_whole_file_under_small_output_budget(
+    repo_with_long_file, monkeypatch
+):
+    # --line-porcelain output for 200 lines is far above this budget, so the
+    # old parser counted only the start of the file.
+    monkeypatch.setenv("GIT_TELEMETRY_MAX_OUTPUT_BYTES", "4000")
+    data = _data(
+        await TOOLS_REGISTRY["trace_file_evolution"]["handler"](
+            {"repo_path": str(repo_with_long_file), "file_path": "big.c"}
+        )
+    )
+    assert data["blame_summary"] == {"Ada": 150, "Grace": 50}
+    assert "blame_note" not in data
+
+
+def test_incremental_blame_parser():
+    sha_a, sha_b = "a" * 40, "b" * 40
+    text = "\n".join(
+        [
+            f"{sha_a} 1 1 3",
+            "author Ada",
+            "filename big.c",
+            f"{sha_b} 4 4 2",
+            "author Grace",
+            "filename big.c",
+            f"{sha_a} 6 6 5",
+            "filename big.c",
+        ]
+    )
+    assert _summarize_incremental_blame(text) == {"Ada": 8, "Grace": 2}
+
+
+class _SlowBlame:
+    returncode = None
+    truncated = False
+
+    async def communicate(self):
+        raise SafeProcessTimeout("subprocess timed out after 15s")
+
+
+@pytest.mark.asyncio
+async def test_blame_timeout_keeps_commit_history(temp_git_repo, monkeypatch):
+    real_exec = file_evolution.asyncio.create_subprocess_exec
+
+    async def fake_exec(*command, **kwargs):
+        if "blame" in command:
+            return _SlowBlame()
+        return await real_exec(*command, **kwargs)
+
+    monkeypatch.setattr(file_evolution.asyncio, "create_subprocess_exec", fake_exec)
+    data = _data(
+        await file_evolution.trace_file_evolution(
+            {"repo_path": str(temp_git_repo), "file_path": "README.md"}
+        )
+    )
+    assert data["commit_history"]
+    assert data["blame_summary"] == {}
+    assert "time limit" in data["blame_note"]
+
+
+@pytest.mark.asyncio
+async def test_git_timeout_reports_a_clear_error(monkeypatch, temp_git_repo):
+    async def slow_tool(arguments):
+        raise SafeProcessTimeout("subprocess timed out after 15s")
+
+    monkeypatch.setitem(TOOLS_REGISTRY["git_timeline"], "handler", slow_tool)
+    result = await _handle_tools_call(
+        {"name": "git_timeline", "arguments": {"since": "1.day.ago"}}
+    )
+    assert result["isError"] is True
+    assert "GIT_TELEMETRY_GIT_TIMEOUT_SECONDS" in result["content"][0]["text"]
+
+
+@pytest.mark.asyncio
+async def test_tag_names_anchor_time_ranges(temp_git_repo):
+    _git(temp_git_repo, "tag", "v1.0")
+    resolved = await resolve_time_range("v1.0", repo_path=str(temp_git_repo))
+    assert resolved["resolved_from"] == "git_ref"
+    assert "warning" not in resolved
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("text", ["--all", "main..HEAD", "HEAD@{1}", "a b"])
+async def test_option_or_range_shaped_refs_are_not_anchors(text, temp_git_repo):
+    resolved = await resolve_time_range(text, repo_path=str(temp_git_repo))
+    assert resolved["resolved_from"] != "git_ref"

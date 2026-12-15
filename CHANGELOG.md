@@ -48,6 +48,18 @@ identifier so the history remains auditable against Git.
   understood instead of falling back.
 - `stash_and_isolate` now says in its description that it stashes
   immediately, and that `operation` is only a label.
+- `trace_file_evolution` blame summaries were wrong for large files.
+  `git blame --line-porcelain` repeats every header for every line, so on
+  `kernel/sched/core.c` in the Linux repository (11,428 lines, 5 MB of
+  output) the 1 MB output limit cut it off and the summary counted 796 lines
+  for the top author instead of 3,571, ranking the wrong person second. Blame
+  now uses `--incremental`, and if blame times out (MAINTAINERS: 60 s) or
+  still overruns the limit, the commit history is returned with a
+  `blame_note` instead of failing the whole tool.
+- A git command that hit `GIT_TELEMETRY_GIT_TIMEOUT_SECONDS` produced "Tool
+  execution failed"; it now says that the time limit was reached.
+- Tag, branch and commit names work as time anchors (`since=v7.4-rc7`).
+  Only `HEAD~N` worked before; other names fell back to the last hour.
 
 ## [0.2.1] — 2026-12-14
 
