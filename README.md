@@ -2,7 +2,7 @@
 
 mcp-name: io.github.rootbid/git-telemetry-mcp
 
-An MCP server implementing the documented, focused subset of the MCP `2026-07-28` protocol. It provides a **Development Time Machine** by analyzing git reflogs, commit history, working directory deltas, and permitted shell history to give AI assistants temporal context.
+An MCP server implementing the documented, focused subset of the MCP `2026-07-28` protocol, and negotiates down to `2025-11-25`, `2025-06-18` or `2025-03-26` for clients that ask for them (Claude Code included). It provides a **Development Time Machine** by analyzing git reflogs, commit history, working directory deltas, and permitted shell history to give AI assistants temporal context.
 
 ## Quick Start
 
