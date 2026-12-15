@@ -24,7 +24,9 @@ identifier so the history remains auditable against Git.
   branch tip.
 - A rejected `repo_path` now reports why (outside
   `GIT_TELEMETRY_ALLOWED_ROOTS`, not a Git worktree, not a directory, path does
-  not exist) instead of "Tool execution failed". The path itself is not echoed.
+  not exist) instead of "Tool execution failed". The path itself is not echoed,
+  and with `GIT_TELEMETRY_ALLOWED_ROOTS` set, any path outside the roots gets
+  the same reason whether or not it exists.
 - Secret scrubbing ran in quadratic time on long runs of letters or digits.
   A single commit with a 200 KB message kept the server busy for over 12
   minutes, and because scrubbing runs on the event loop, every other client
@@ -33,8 +35,9 @@ identifier so the history remains auditable against Git.
   bounded lengths; the same call takes under 3 seconds.
 - Paths with spaces or non-ASCII characters were truncated or C-quoted in
   `get_active_context_pack` and `working_dir_delta` (`données/ünïcödé file.txt`
-  came back as `file.txt"`). Git now runs with `core.quotePath=false`, and
-  porcelain v2 status is parsed by field count.
+  came back as `file.txt"`). Porcelain v2 status is now parsed by field
+  count and Git's C-quoted paths are decoded; names that are not valid UTF-8
+  are decoded with replacement characters rather than failing.
 - `working_dir_delta` ignored unmerged (conflicted) files. They are listed
   under `unmerged` and counted in the summary.
 - On a detached HEAD (mid-rebase, bisect, CI checkouts),
@@ -60,10 +63,14 @@ identifier so the history remains auditable against Git.
   execution failed"; it now says that the time limit was reached.
 - Tag, branch and commit names work as time anchors (`since=v7.4-rc7`).
   Only `HEAD~N` worked before; other names fell back to the last hour.
+  Revision ranges (`a..b`) are not accepted as anchors.
 - Invalid tool arguments are explained by name: missing required arguments,
   wrong types, enum values, and unknown arguments together with the expected
-  ones. Values are never echoed. Unknown arguments are now rejected instead of
-  ignored. Claude Code guessed `base`/`head` for `conflict_prelim_check` and,
+  ones. Values are never echoed, and argument names are echoed only when they
+  look like identifiers and contain no secret. Unknown arguments are now
+  rejected instead of ignored; `working_dir_delta` declares the
+  `exclude_patterns` argument it already read, which also no longer emits a
+  stray `--` pathspec per pattern. Claude Code guessed `base`/`head` for `conflict_prelim_check` and,
   told only "Invalid tool arguments", gave up on the tools.
 - Calling a tool without `repo_path` when the server's own directory is not a
   usable repository now says to pass the repository's absolute path, and every

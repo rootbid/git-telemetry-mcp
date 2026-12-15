@@ -23,9 +23,9 @@ DEFAULT_SECRET_PATTERNS: list[str] = [
     # Authorization headers
     r"(?i)authorization\s*:\s*(?:Bearer|Basic|Digest|HOBA|Mutual|AWS4-HMAC-SHA256)\s+[A-Za-z0-9._\-~+/=]+",
     # URLs with embedded credentials (e.g. https://user:pass@host). The
-    # password may contain "/", so it runs to the last "@" before whitespace,
-    # within 512 characters. The bounds and lookbehinds keep matching linear.
-    r"(?i)(?<![a-z0-9+\-.])[a-z][a-z0-9+\-.]*://[^:\s/@]{1,256}:[^@\s]{1,512}@[^\s/]+",
+    # password may contain "/", so it runs to the last "@" before whitespace.
+    # Bounded repeats keep matching linear on long runs of scheme characters.
+    r"(?i)[a-z][a-z0-9+\-.]{0,31}://[^:\s/@]{1,1024}:[^@\s]{1,2048}@[^\s/]+",
     # Token-only userinfo (e.g. https://<token>@github.com); the length floor
     # keeps ordinary usernames such as git@ readable.
     r"(?i)\bhttps?://[^\s/@:]{16,}@[^\s/]+",

@@ -141,6 +141,12 @@ TOOLS_REGISTRY: dict[str, dict] = {
                     "type": "boolean",
                     "description": "Include full diff content (default: false).",
                 },
+                "exclude_patterns": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "maxItems": 50,
+                    "description": "Paths or globs to leave out of the diff.",
+                },
             },
         },
         data_schema={

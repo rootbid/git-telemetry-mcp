@@ -1,6 +1,7 @@
 """Regressions for bugs found while recording demos against real clients."""
 
 import json
+import os
 import subprocess
 import time
 from pathlib import Path
@@ -515,3 +516,95 @@ async def test_missing_repo_path_tells_the_caller_to_send_one(
     text = result["content"][0]["text"]
     assert text.startswith("Invalid repo_path: repo_path was not given")
     assert "absolute path" in text
+
+
+# --- Review findings on this branch ---
+
+
+@pytest.fixture
+def repo_with_latin1_name(temp_git_repo):
+    path = os.fsencode(temp_git_repo) + b"/caf\xe9.txt"
+    with open(path, "wb") as fh:
+        fh.write(b"one\n")
+    _git(temp_git_repo, "add", "-A")
+    _git(temp_git_repo, "commit", "-qm", "latin-1 name")
+    with open(path, "wb") as fh:
+        fh.write(b"two\n")
+    return temp_git_repo
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "tool", ["working_dir_delta", "explain_uncommitted_drift", "get_active_context_pack"]
+)
+async def test_non_utf8_file_names_do_not_break_tools(tool, repo_with_latin1_name):
+    result = await _handle_tools_call(
+        {"name": tool, "arguments": {"repo_path": str(repo_with_latin1_name)}}
+    )
+    assert not result.get("isError"), result
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path", ["/etc/passwd", "/etc/does-not-exist", "/etc"])
+async def test_outside_roots_hides_whether_a_path_exists(path, tmp_path, monkeypatch):
+    monkeypatch.setenv("GIT_TELEMETRY_ALLOWED_ROOTS", str(tmp_path))
+    result = await _handle_tools_call(
+        {"name": "get_active_context_pack", "arguments": {"repo_path": path}}
+    )
+    assert result["content"][0]["text"] == (
+        "Invalid repo_path: outside GIT_TELEMETRY_ALLOWED_ROOTS"
+    )
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "42https://deploy:hunter2@host",
+        "-https://user:hunter2@host/x",
+        "..https://user:hunter2@host",
+        "https://oauth2:" + "A" * 600 + "@gitlab.com/x",
+    ],
+)
+def test_url_credentials_in_awkward_positions_are_redacted(line):
+    out = scrub_text(line)
+    assert "hunter2" not in out and "A" * 600 not in out
+
+
+@pytest.mark.asyncio
+async def test_working_dir_delta_accepts_exclude_patterns(temp_git_repo):
+    (temp_git_repo / "README.md").write_text("changed\n")
+    (temp_git_repo / "other.txt").write_text("x\n")
+    _git(temp_git_repo, "add", "other.txt")
+    _git(temp_git_repo, "commit", "-qm", "other")
+    (temp_git_repo / "other.txt").write_text("y\n")
+    result = await _handle_tools_call(
+        {
+            "name": "working_dir_delta",
+            "arguments": {
+                "repo_path": str(temp_git_repo),
+                "include_diff": True,
+                "exclude_patterns": ["other.txt", "*.log"],
+            },
+        }
+    )
+    assert not result.get("isError"), result
+    diff = json.dumps(result["structuredContent"])
+    assert "README.md" in diff and "+y" not in diff
+
+
+@pytest.mark.asyncio
+async def test_secret_or_multiline_argument_names_are_not_echoed():
+    token = "ghp_" + "a" * 36
+    result = await _handle_tools_call(
+        {"name": "git_timeline", "arguments": {"since": "1.day.ago", token: 1, "x\n": 1}}
+    )
+    text = result["content"][0]["text"]
+    assert token not in text and "x\n" not in text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("text", ["v1..main", "v1...main"])
+async def test_revision_ranges_are_not_time_anchors(text, temp_git_repo):
+    _git(temp_git_repo, "tag", "v1")
+    resolved = await resolve_time_range(text, repo_path=str(temp_git_repo))
+    assert resolved["resolved_from"] != "git_ref"

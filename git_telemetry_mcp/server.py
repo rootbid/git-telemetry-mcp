@@ -159,7 +159,7 @@ def _tool_validator(name: str) -> jsonschema.protocols.Validator | None:
     return validator_class(schema)
 
 
-_SAFE_ARGUMENT_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_-]{0,63}$")
+_SAFE_ARGUMENT_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_-]{0,63}")
 
 
 def _argument_problems(name: str, arguments: dict) -> list[str]:
@@ -176,7 +176,7 @@ def _argument_problems(name: str, arguments: dict) -> list[str]:
     problems: list[str] = []
     unknown = [key for key in arguments if key not in known]
     if unknown:
-        shown = [key for key in unknown if _SAFE_ARGUMENT_NAME.match(str(key))][:5]
+        shown = [key for key in unknown if _SAFE_ARGUMENT_NAME.fullmatch(str(key))][:5]
         label = ", ".join(f"'{key}'" for key in shown) or "an unrecognised name"
         problems.append(f"unknown argument {label}; expected one of: {', '.join(known)}")
     try:
@@ -210,7 +210,10 @@ def _invalid_arguments_message(name: str, arguments: Any) -> str:
     if not isinstance(arguments, dict) or name not in TOOLS_REGISTRY:
         return "Invalid tool arguments"
     problems = _argument_problems(name, arguments)
-    return "Invalid tool arguments: " + "; ".join(problems) if problems else "Invalid tool arguments"
+    if not problems:
+        return "Invalid tool arguments"
+    # Argument names come from the caller; a token pasted as a name stays out.
+    return scrub_text("Invalid tool arguments: " + "; ".join(problems))
 
 
 def _input_required_result(result: dict[str, Any]) -> dict[str, Any]:

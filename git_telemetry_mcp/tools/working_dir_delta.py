@@ -36,8 +36,8 @@ async def working_dir_delta(arguments: dict) -> str:
     if exclude_patterns:
         # Git's pathspec needs to be after the command, separated by --
         # and each pattern needs to be prefixed with ':(exclude)'
-        for pattern in exclude_patterns:
-            exclude_args.extend(["--", f":(exclude){pattern}"])
+        exclude_args.append("--")
+        exclude_args.extend(f":(exclude){pattern}" for pattern in exclude_patterns)
 
     status_cmd = ["git", "-C", repo_path, "status", "--porcelain=v2"]
     stat_cmd = ["git", "-C", repo_path, "diff", "--stat"]

@@ -111,7 +111,7 @@ _GIT_NATIVE_UNIT_SECONDS = {
 _REVISION_RE = re.compile(r"^(HEAD(?:~[1-9][0-9]*|\^[1-9][0-9]*)?)$")
 # Tag, branch or commit names usable as "since <ref>" anchors: no spaces, and
 # none of the characters Git uses for revision ranges or reflog selectors.
-_REF_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/+-]{0,199}$")
+_REF_RE = re.compile(r"(?!.*\.\.)[A-Za-z0-9][A-Za-z0-9._/+-]{0,199}")
 
 
 def parse_relative_duration(text: str) -> float | None:

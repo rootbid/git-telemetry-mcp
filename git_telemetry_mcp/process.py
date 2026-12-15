@@ -120,8 +120,6 @@ _SAFE_GIT_CONFIG: tuple[str, ...] = (
     "core.hooksPath=/dev/null",
     "core.fsmonitor=false",
     "core.pager=cat",
-    # Report non-ASCII paths as UTF-8 instead of C-quoted octal escapes.
-    "core.quotePath=false",
     "diff.external=",
     "diff.trustExitCode=false",
     "log.showSignature=false",
@@ -370,6 +368,18 @@ async def validate_repo_path(repo_path: Any) -> str:
             "Invalid repo_path: expected a non-empty path to a Git worktree",
             "expected a non-empty path to a Git worktree",
         )
+    roots = _allowed_roots()
+    if roots is not None:
+        # Check the roots before existence, so callers cannot probe which
+        # paths exist outside them from the different error reasons.
+        try:
+            candidate = Path(repo_path).expanduser().resolve(strict=False)
+        except (OSError, RuntimeError, TypeError, ValueError):
+            candidate = None
+        if candidate is None or not _inside_roots(candidate, roots):
+            raise RepoPathError(
+                f"Invalid repo_path {repo_path!r}: outside allowed roots", _OUTSIDE_ROOTS
+            )
     try:
         canonical = Path(repo_path).expanduser().resolve(strict=True)
     except (OSError, RuntimeError, TypeError) as exc:
@@ -381,7 +391,6 @@ async def validate_repo_path(repo_path: Any) -> str:
             f"Invalid repo_path {repo_path!r}: not a directory", "not a directory"
         )
 
-    roots = _allowed_roots()
     if roots is not None and not _inside_roots(canonical, roots):
         raise RepoPathError(
             f"Invalid repo_path {repo_path!r}: outside allowed roots", _OUTSIDE_ROOTS
