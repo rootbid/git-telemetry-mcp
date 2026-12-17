@@ -27,10 +27,13 @@ from git_telemetry_mcp.index.sync import (
     head_source_key,
     sync,
 )
+from git_telemetry_mcp.index.watcher import RepoWatcher
 from git_telemetry_mcp.privacy import scrub_fingerprint
 from git_telemetry_mcp.temporal import GitTemporalProvider, TemporalProvider
 
 __all__ = [
+    "close_all",
+    "enable_watchers",
     "health",
     "index_dir",
     "index_enabled",
@@ -53,6 +56,7 @@ class _Entry:
     lock_loop: asyncio.AbstractEventLoop | None = None
     last_report: SyncReport | None = None
     file_id: tuple[int, int] | None = None
+    watcher: RepoWatcher | None = None
     extras: dict[str, object] = field(default_factory=dict)
 
     def lock_for_running_loop(self) -> asyncio.Lock:
@@ -66,6 +70,33 @@ class _Entry:
 
 _ENTRIES: OrderedDict[str, _Entry] = OrderedDict()
 _WARNED: set[str] = set()
+# Watchers only run inside a live server (the Starlette lifespan turns them
+# on); one-shot callers and tests get the plain stat-walk sync.
+_WATCHERS_ENABLED = False
+
+
+def enable_watchers(enabled: bool) -> None:
+    global _WATCHERS_ENABLED
+    _WATCHERS_ENABLED = enabled
+
+
+def _start_watcher(entry: _Entry) -> None:
+    if not (_WATCHERS_ENABLED and _env_flag("GIT_TELEMETRY_WATCH")):
+        return
+
+    async def prewarm() -> None:
+        async with entry.lock_for_running_loop():
+            await _sync_entry(entry)
+
+    entry.watcher = RepoWatcher(entry.layout, on_change=prewarm)
+    entry.watcher.start()
+
+
+def _drop(entry: _Entry) -> None:
+    # The store is not closed: a request may still read from it. The
+    # connection closes when the last reference goes away.
+    if entry.watcher is not None:
+        entry.watcher.close_nowait()
 
 
 def _env_flag(name: str, default: bool = True) -> bool:
@@ -131,18 +162,17 @@ async def _entry_for(layout: RepoLayout) -> _Entry:
     key = os.path.realpath(layout.git_dir)
     entry = _ENTRIES.get(key)
     if entry is not None and not _still_current(entry):
-        # Not closed: a concurrent request may still read from it.
         del _ENTRIES[key]
+        _drop(entry)
         entry = None
     if entry is None:
         store = await asyncio.to_thread(_open_store, layout)
         entry = _Entry(layout=layout, store=store, file_id=_file_id(store))
         _ENTRIES[key] = entry
+        _start_watcher(entry)
         limit = _env_int("GIT_TELEMETRY_INDEX_MAX_REPOS", _DEFAULT_MAX_REPOS)
         while len(_ENTRIES) > limit:
-            # Not closed here: a request may still hold the store. The
-            # connection closes when the last reference goes away.
-            _ENTRIES.popitem(last=False)
+            _drop(_ENTRIES.popitem(last=False)[1])
     else:
         _ENTRIES.move_to_end(key)
     return entry
@@ -172,12 +202,7 @@ async def provider_for(repo_path: str) -> TemporalProvider:
             return _fallback(repo_path, "unavailable")
         entry = await _entry_for(layout)
         async with entry.lock_for_running_loop():
-            report = await sync(
-                entry.store,
-                layout,
-                max_events=_env_int("GIT_TELEMETRY_INDEX_MAX_EVENTS", _DEFAULT_MAX_EVENTS, 1000),
-            )
-        entry.last_report = report
+            report = await _sync_entry(entry)
         return IndexedTemporalProvider(
             repo_path,
             entry.store,
@@ -186,27 +211,69 @@ async def provider_for(repo_path: str) -> TemporalProvider:
         )
     except Exception as exc:  # noqa: BLE001 - the cache must never fail a request
         key = str(layout.git_dir) if layout else os.fspath(repo_path)
-        _ENTRIES.pop(os.path.realpath(key), None)
+        failed = _ENTRIES.pop(os.path.realpath(key), None)
+        if failed is not None:
+            _drop(failed)
         _warn_once(key, f"falling back to git ({type(exc).__name__}: {exc})")
         return _fallback(repo_path, "unavailable")
 
 
+async def _sync_entry(entry: _Entry) -> SyncReport:
+    """Sync unless a healthy watcher proves nothing changed. Hold the lock."""
+    watcher = entry.watcher
+    if watcher is not None and watcher.clean():
+        report = SyncReport()
+    else:
+        generation = watcher.generation() if watcher is not None else 0
+        ready = watcher is not None and watcher.ready
+        report = await sync(
+            entry.store,
+            entry.layout,
+            max_events=_env_int("GIT_TELEMETRY_INDEX_MAX_EVENTS", _DEFAULT_MAX_EVENTS, 1000),
+        )
+        if watcher is not None and ready:
+            watcher.mark_synced(generation)
+    entry.last_report = report
+    return report
+
+
+def _entry_for_path(repo_path: str) -> _Entry | None:
+    target = os.path.realpath(repo_path)
+    for entry in _ENTRIES.values():
+        if target in (os.path.realpath(entry.layout.worktree), os.path.realpath(entry.layout.git_dir)):
+            return entry
+    return None
+
+
 def last_report(repo_path: str) -> SyncReport | None:
     """Most recent sync report for an already-registered repository."""
-    for entry in _ENTRIES.values():
-        if os.path.realpath(entry.layout.worktree) == os.path.realpath(repo_path):
-            return entry.last_report
-    return None
+    entry = _entry_for_path(repo_path)
+    return entry.last_report if entry is not None else None
 
 
 def health() -> dict[str, int]:
     """Counts only; no paths, so ``/health`` reveals nothing about repos."""
-    return {"repos": len(_ENTRIES), "watchers": 0, "unhealthy": 0}
+    watchers = [entry.watcher for entry in _ENTRIES.values() if entry.watcher is not None]
+    healthy = sum(1 for watcher in watchers if watcher.healthy)
+    return {"repos": len(_ENTRIES), "watchers": healthy, "unhealthy": len(watchers) - healthy}
+
+
+async def close_all() -> None:
+    """Stop every watcher and forget every repository (server shutdown)."""
+    entries = list(_ENTRIES.values())
+    _ENTRIES.clear()
+    for entry in entries:
+        if entry.watcher is not None:
+            await entry.watcher.close()
+        with contextlib.suppress(sqlite3.Error):
+            entry.store.close()
 
 
 def reset() -> None:
-    """Forget every registered repository (tests, shutdown)."""
+    """Forget every registered repository (tests)."""
     for entry in _ENTRIES.values():
+        if entry.watcher is not None:
+            entry.watcher.close_nowait()
         with contextlib.suppress(sqlite3.Error):
             entry.store.close()
     _ENTRIES.clear()

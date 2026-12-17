@@ -57,3 +57,29 @@ async def test_ordinal_resolution_warm_p95_under_50ms(big_repo):
     )
     print(f"ordinal p95={p95:.1f}ms")
     assert p95 < BUDGET_MS
+
+
+async def test_git_timeline_warm_p95_with_watcher(big_repo):
+    import asyncio
+
+    from git_telemetry_mcp.index import registry
+    from git_telemetry_mcp.index.registry import provider_for
+
+    registry.enable_watchers(True)
+    try:
+        for _ in range(200):
+            await provider_for(str(big_repo))
+            entry = registry._entry_for_path(str(big_repo))
+            if entry and entry.watcher and entry.watcher.clean():
+                break
+            await asyncio.sleep(0.05)
+        else:
+            raise AssertionError("watcher never became clean")
+        p95 = await p95_ms(
+            lambda: git_timeline({"since": "last 24h", "repo_path": str(big_repo)})
+        )
+        print(f"git_timeline (watcher) p95={p95:.1f}ms")
+        assert p95 < BUDGET_MS
+    finally:
+        registry.enable_watchers(False)
+        await registry.close_all()

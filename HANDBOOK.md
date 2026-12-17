@@ -62,6 +62,7 @@ git_telemetry_mcp/
 - **How it stays current:** before each query, appended reflog lines are read directly from `.git/logs/` (no subprocess). Commits and branches are re-read only when refs change, and only commits the index has not seen are fetched. Rewritten reflogs (`git reflog expire`, `gc`, deleted branches) are re-ingested.
 - **Never authoritative:** the index is a cache. Deleting it, or a corrupt file, a schema upgrade or a change to `GIT_TELEMETRY_EXCLUDE_PATTERNS`, rebuilds it on the next call with identical results. Any failure falls back to running `git` directly. Reftable repositories always use the fallback.
 - **`data._meta`** on these tools reports `index` (`warm`, `cold`, `unavailable` or `disabled`) and `truncated` (`true` when more than 10,000 events matched and only the newest were returned).
+- **Watchers:** while the server runs, `watchfiles` watches each open repository's `logs/`, `refs/`, `packed-refs` and `HEAD` files. A change triggers a background sync, so the next query is already warm. If a watcher is not yet registered, fails, or inotify drops events, queries fall back to the stat check, so correctness never depends on it.
 - **Shell history** used by `dev_activity` is indexed in memory only and never written to disk. Appended commands are parsed once per server process.
 - **Wiping it:** stop the server and delete the index directory.
 
@@ -71,6 +72,7 @@ git_telemetry_mcp/
 | `GIT_TELEMETRY_INDEX_DIR` | `${XDG_CACHE_HOME:-~/.cache}/git-telemetry-mcp/index` | Where index files live. If it cannot be used, the index is kept in memory. |
 | `GIT_TELEMETRY_INDEX_MAX_EVENTS` | `200000` | Events kept per repository; the oldest are dropped first. |
 | `GIT_TELEMETRY_INDEX_MAX_REPOS` | `8` | Repositories kept open at once (least recently used are released). |
+| `GIT_TELEMETRY_WATCH` | `1` | Set to `0` to disable file watchers. While the server runs, a watcher per open repository lets idle queries skip even the stat check; results are the same either way. |
 
 ---
 
@@ -95,7 +97,7 @@ uv run uvicorn git_telemetry_mcp.server:app --reload --port 8787
 |----------|--------|---------|
 | `/mcp` | POST | Stateless HTTP JSON-RPC 2.0 endpoint |
 | `/sse` | GET | Server-Sent Events (SSE) streaming session connection |
-| `/health` | GET | Health check returning server version and status |
+| `/health` | GET | Health check returning server version, status, and index counts (`index.repos`, `index.watchers`, `index.unhealthy`; no paths) |
 
 ---
 

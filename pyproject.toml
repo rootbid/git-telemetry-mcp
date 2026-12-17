@@ -25,6 +25,7 @@ dependencies = [
     "starlette>=0.46",
     "uvicorn[standard]>=0.34",
     "sse-starlette>=2.2",
+    "watchfiles>=1.0",
 ]
 
 [project.scripts]

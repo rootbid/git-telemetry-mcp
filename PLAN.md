@@ -147,7 +147,7 @@ detection), `cache.py` (TTL/LRU). `get_temporal_snapshot` and
 privacy serializer gate; invalid resource/prompt names return structured errors.
 Phase 2 hardening additionally validates repository boundaries and bounds resource output.
 
-### Phase 3 — Event-Driven Indexer & Checkpoint Persistence
+### Phase 3 — Event-Driven Indexer & Checkpoint Persistence [COMPLETE]
 
 Performance backbone for `<50ms` answers on large repos.
 
@@ -164,6 +164,27 @@ Performance backbone for `<50ms` answers on large repos.
 **Exit criteria:** benchmark on a synthetic large repo (≥100k reflog entries)
 shows warm-query p95 `<50ms`; kill-and-restart reproduces results from the
 index; deleting the index degrades gracefully to a cold scan.
+
+**Status & Exit criteria met** (plan: `docs/superpowers/plans/2026-12-17-phase3-event-driven-indexer.md`):
+- `uv run pytest -m bench` on a synthetic repo with 100k HEAD reflog entries, 2k commits and 50 branches (2-core devbox). Warm p95, before → after:
+
+  | Query | Before Phase 3 | After |
+  |---|---|---|
+  | `git_timeline` (24h window) | 190 ms (≈990 ms before the scrub memo) | 5.5–7.3 ms; 5.5 ms with watcher |
+  | `get_session_timeline` | 223 ms | 9–15 ms (noise up to 38 ms on a loaded box; dominated by its `find` subprocess) |
+  | ordinal (`"3 checkouts ago"`) | 217 ms | 1.4–2.9 ms |
+  | `dev_activity` history lookup (1 MiB) | 13.5 ms | 0.2 ms |
+- Kill-and-restart: a second process reuses the index with zero reflog lines re-read and an identical payload (`tests/test_index_persistence.py::test_restart_resumes_without_rescan`).
+- Deleting or corrupting the index degrades to a cold rebuild with identical results, including deletion while the server runs.
+- Cold == warm == subprocess provider, checked by parity tests over merges, rebases, amends, stashes and linked worktrees (`tests/test_index_parity.py`).
+
+**Key Learnings & Architectural Refinements from Phase 3:**
+1. **The bottleneck was the privacy gate, not git.** About 80% of a snapshot cache *hit* was spent re-scrubbing the same reflog strings. Memoizing short strings (≤512 chars, per pattern set) cut that 10× without bypassing the gate.
+2. **Tail-on-read for correctness, watchers for speed.** Reflogs are append-only between rewrites, so a byte offset plus a hash of the ingested prefix detects appends and rewrites exactly with no subprocess. Watchers only let an idle query skip the stat walk, and a generation counter (not a dirty flag) keeps a mid-sync change from being lost.
+3. **Index location moved out of the repo.** It lives in `~/.cache/git-telemetry-mcp/index/`, one SQLite file per git dir (worktrees name their HEAD logs differently), `0700`/`0600`, scrubbed at ingest and rebuilt when the scrub configuration changes.
+4. **Concurrency is real.** Two server processes double-ingested every line until each source moved to a compare-and-set transaction and commits got a unique key.
+5. **Parity tests found pre-existing bugs**, all fixed: reflog events carried the commit date, history was capped at the newest 10k events, ordinals counted HEAD and branch reflog copies twice, and `dev_activity` read the oldest end of large histories.
+6. **Shell history stays in memory.** It is the most sensitive source, so its index is never persisted.
 
 ### Phase 4 — Advanced Semantic Intelligence
 

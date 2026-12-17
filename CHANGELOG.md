@@ -25,6 +25,11 @@ identifier so the history remains auditable against Git.
   index: appended commands are parsed once, and a warm lookup over a 1 MiB
   history takes about 0.2 ms instead of about 13.5 ms. Shell history is never
   written to the on-disk index.
+- While the server runs, `watchfiles` watches each open repository's refs
+  and reflogs. A change starts a background sync, and idle queries skip the
+  stat check. Set `GIT_TELEMETRY_WATCH=0` to disable. `/health` reports index
+  and watcher counts. `watchfiles` is now a direct dependency (it was
+  already installed with `uvicorn[standard]`).
 - `git_timeline` and `get_session_timeline` report `data._meta.index` and
   `data._meta.truncated`.
 
