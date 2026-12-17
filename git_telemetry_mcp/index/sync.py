@@ -47,7 +47,6 @@ MAX_INDEX_COMMITS = 50_000
 _INCREMENTAL_COMMIT_LIMIT = 256
 _GIT_OUTPUT_BYTES = 64 * 1024 * 1024
 _REFS_META_KEY = "refs_fingerprint"
-_INSERT_BATCH = 5_000
 _LAYOUT_CACHE_SIZE = 64
 
 
@@ -245,19 +244,16 @@ def _ingest_reflogs(store: IndexStore, layout: RepoLayout, report: SyncReport) -
             lines, state, rewritten = read_appended(Path(source.path), prev, key=source.key)
         except OSError:
             continue
-        if rewritten:
-            store.delete_source(source.key)
-            report.rebuilt_sources.append(source.key)
+        rows: list[EventRow] = []
         if lines:
             if known is None:
                 known = _known_refs(layout, sources)
-            short = shorten_ref(source.ref, known)
             start = 0 if (prev is None or rewritten) else prev.offset
-            rows = _rows_for_lines(source, lines, start, short)
-            for i in range(0, len(rows), _INSERT_BATCH):
-                store.upsert_events(rows[i : i + _INSERT_BATCH])
+            rows = _rows_for_lines(source, lines, start, shorten_ref(source.ref, known))
+        if store.commit_source(prev, state, rows, replace=prev is None or rewritten):
             report.reflog_lines += len(lines)
-        store.put_source(state)
+            if rewritten:
+                report.rebuilt_sources.append(source.key)
 
 
 def _refs_fingerprint(layout: RepoLayout) -> str:

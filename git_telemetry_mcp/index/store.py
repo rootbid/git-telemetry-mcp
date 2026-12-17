@@ -24,7 +24,7 @@ from git_telemetry_mcp.privacy import scrub_data
 
 __all__ = ["SCHEMA_VERSION", "EventRow", "IndexStore", "SourceState", "make_event_row"]
 
-SCHEMA_VERSION = "1"
+SCHEMA_VERSION = "2"
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -49,7 +49,9 @@ CREATE TABLE IF NOT EXISTS events (
 CREATE INDEX IF NOT EXISTS events_ts ON events (ts DESC, seq DESC, id DESC);
 CREATE INDEX IF NOT EXISTS events_action ON events (type, action, ts DESC, seq DESC, id DESC);
 CREATE INDEX IF NOT EXISTS events_source ON events (source);
-CREATE INDEX IF NOT EXISTS events_key ON events (type, key);
+-- Commits are keyed by object id; concurrent writers (two server processes
+-- on one repository) must not insert the same commit twice.
+CREATE UNIQUE INDEX IF NOT EXISTS events_key ON events (type, key) WHERE key IS NOT NULL;
 """
 
 _ORDER = "ORDER BY ts DESC, seq DESC, id DESC"
@@ -213,7 +215,7 @@ class IndexStore:
 
     def _insert(self, rows: list[EventRow]) -> None:
         self._conn.executemany(
-            "INSERT INTO events (ts, type, source, seq, action, key, payload)"
+            "INSERT OR IGNORE INTO events (ts, type, source, seq, action, key, payload)"
             " VALUES (?, ?, ?, ?, ?, ?, ?)",
             [
                 (r.ts, r.type, r.source, r.seq, r.action, r.key,
@@ -228,6 +230,39 @@ class IndexStore:
         with self._lock, self._conn:
             self._conn.execute("BEGIN IMMEDIATE")
             self._insert(rows)
+
+    def commit_source(
+        self,
+        expected: SourceState | None,
+        state: SourceState,
+        rows: list[EventRow],
+        *,
+        replace: bool,
+    ) -> bool:
+        """Atomically ingest one source's new rows and advance its offset.
+
+        Compare-and-set on the stored source state: if another process
+        advanced it since ``expected`` was read, nothing is written and False
+        is returned (that process already ingested the same lines). With
+        ``replace`` the source's existing rows are dropped first (first
+        ingest or a rewritten file).
+        """
+        with self._lock, self._conn:
+            self._conn.execute("BEGIN IMMEDIATE")
+            row = self._conn.execute(
+                "SELECT * FROM sources WHERE path = ?", (state.path,)
+            ).fetchone()
+            current = SourceState(*row) if row else None
+            if current != expected:
+                return False
+            if replace:
+                self._conn.execute("DELETE FROM events WHERE source = ?", (state.path,))
+            self._insert(rows)
+            self._conn.execute(
+                "INSERT OR REPLACE INTO sources VALUES (?, ?, ?, ?, ?, ?)",
+                (state.path, state.inode, state.size, state.mtime_ns, state.offset, state.head_hash),
+            )
+            return True
 
     def delete_source(self, source: str) -> None:
         with self._lock, self._conn:

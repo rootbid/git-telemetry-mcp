@@ -52,6 +52,7 @@ class _Entry:
     lock: asyncio.Lock | None = None
     lock_loop: asyncio.AbstractEventLoop | None = None
     last_report: SyncReport | None = None
+    file_id: tuple[int, int] | None = None
     extras: dict[str, object] = field(default_factory=dict)
 
     def lock_for_running_loop(self) -> asyncio.Lock:
@@ -110,12 +111,32 @@ def _open_store(layout: RepoLayout) -> IndexStore:
         return IndexStore.open(None, git_dir=str(layout.git_dir), scrub_fingerprint=fingerprint)
 
 
+def _file_id(store: IndexStore) -> tuple[int, int] | None:
+    if store.path is None:
+        return None
+    try:
+        info = os.stat(store.path)
+    except OSError:
+        return None
+    return info.st_dev, info.st_ino
+
+
+def _still_current(entry: _Entry) -> bool:
+    """False when the index file was deleted or replaced under us (a user
+    wiping the cache); writing on would go to an unlinked file."""
+    return entry.store.path is None or _file_id(entry.store) == entry.file_id
+
+
 async def _entry_for(layout: RepoLayout) -> _Entry:
     key = os.path.realpath(layout.git_dir)
     entry = _ENTRIES.get(key)
+    if entry is not None and not _still_current(entry):
+        # Not closed: a concurrent request may still read from it.
+        del _ENTRIES[key]
+        entry = None
     if entry is None:
         store = await asyncio.to_thread(_open_store, layout)
-        entry = _Entry(layout=layout, store=store)
+        entry = _Entry(layout=layout, store=store, file_id=_file_id(store))
         _ENTRIES[key] = entry
         limit = _env_int("GIT_TELEMETRY_INDEX_MAX_REPOS", _DEFAULT_MAX_REPOS)
         while len(_ENTRIES) > limit:

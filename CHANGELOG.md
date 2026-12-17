@@ -17,6 +17,10 @@ identifier so the history remains auditable against Git.
   falls back to `git`. New settings: `GIT_TELEMETRY_INDEX`,
   `GIT_TELEMETRY_INDEX_DIR`, `GIT_TELEMETRY_INDEX_MAX_EVENTS`,
   `GIT_TELEMETRY_INDEX_MAX_REPOS`.
+- Several server processes can share one index: each reflog file is
+  ingested with an atomic compare-and-set on its stored offset, and commits
+  are unique by object id. Deleting the index while the server runs makes
+  the next call rebuild it instead of writing to the unlinked file.
 - `git_timeline` and `get_session_timeline` report `data._meta.index` and
   `data._meta.truncated`.
 
