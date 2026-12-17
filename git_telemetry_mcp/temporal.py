@@ -334,6 +334,47 @@ def _reflog_action(message: str) -> str:
     return first.split()[0] if first else "unknown"
 
 
+COMMIT_FORMAT = "%H%x00%ct%x00%cI%x00%an%x00%s"
+BRANCH_FORMAT = "%(refname:short)%00%(objectname)%00%(committerdate:iso-strict)"
+
+
+def parse_commit_lines(raw: bytes, limit: int = _MAX_EVENTS) -> list[dict[str, Any]]:
+    """Parse ``git log --format=COMMIT_FORMAT`` output into commit events."""
+    events: list[dict[str, Any]] = []
+    for line in raw.decode(errors="replace").splitlines()[:limit]:
+        parts = line.split("\x00", 4)
+        if len(parts) != 5:
+            continue
+        sha, _epoch, iso, author, message = parts
+        timestamp = _parse_timestamp(iso)
+        if timestamp is not None:
+            events.append(
+                _event(
+                    "commit",
+                    timestamp,
+                    anchor=sha,
+                    sha=sha[:12],
+                    message=message,
+                    author=author,
+                )
+            )
+    return events
+
+
+def parse_branch_lines(raw: bytes, limit: int = _MAX_EVENTS) -> list[dict[str, Any]]:
+    """Parse ``git for-each-ref --format=BRANCH_FORMAT`` output."""
+    events: list[dict[str, Any]] = []
+    for line in raw.decode(errors="replace").splitlines()[:limit]:
+        parts = line.split("\x00", 2)
+        if len(parts) != 3:
+            continue
+        branch, sha, iso = parts
+        timestamp = _parse_timestamp(iso)
+        if timestamp is not None:
+            events.append(_event("branch", timestamp, anchor=branch, sha=sha[:12], branch=branch))
+    return events
+
+
 class GitTemporalProvider:
     """Load and index repository chronology once per provider instance."""
 
@@ -366,7 +407,7 @@ class GitTemporalProvider:
                 "--all",
                 f"--max-count={_MAX_EVENTS}",
                 "--date=iso-strict",
-                "--format=%H%x00%ct%x00%cI%x00%an%x00%s",
+                f"--format={COMMIT_FORMAT}",
             ),
             _run_git(
                 self.repo_path,
@@ -381,7 +422,7 @@ class GitTemporalProvider:
                 "for-each-ref",
                 f"--count={_MAX_EVENTS}",
                 "refs/heads",
-                "--format=%(refname:short)%00%(objectname)%00%(committerdate:iso-strict)",
+                f"--format={BRANCH_FORMAT}",
             ),
         )
         events: list[dict[str, Any]] = []
@@ -406,23 +447,7 @@ class GitTemporalProvider:
                 )
             )
 
-        for line in commits_raw.decode(errors="replace").splitlines()[:_MAX_EVENTS]:
-            parts = line.split("\x00", 4)
-            if len(parts) != 5:
-                continue
-            sha, _epoch, iso, author, message = parts
-            timestamp = _parse_timestamp(iso)
-            if timestamp is not None:
-                events.append(
-                    _event(
-                        "commit",
-                        timestamp,
-                        anchor=sha,
-                        sha=sha[:12],
-                        message=message,
-                        author=author,
-                    )
-                )
+        events.extend(parse_commit_lines(commits_raw))
 
         for line in stashes_raw.decode(errors="replace").splitlines()[:_MAX_EVENTS]:
             parts = line.split("\x00", 3)
@@ -433,14 +458,7 @@ class GitTemporalProvider:
             if timestamp is not None:
                 events.append(_event("stash", timestamp, anchor=sha, sha=sha[:12], message=message))
 
-        for line in branches_raw.decode(errors="replace").splitlines()[:_MAX_EVENTS]:
-            parts = line.split("\x00", 2)
-            if len(parts) != 3:
-                continue
-            branch, sha, iso = parts
-            timestamp = _parse_timestamp(iso)
-            if timestamp is not None:
-                events.append(_event("branch", timestamp, anchor=branch, sha=sha[:12], branch=branch))
+        events.extend(parse_branch_lines(branches_raw))
 
         events.sort(key=lambda item: item["timestamp"], reverse=True)
         return events[:_MAX_EVENTS]

@@ -167,7 +167,7 @@ class IndexStore:
             try:
                 conn = cls._connect(str(path))
                 meta = cls._read_meta(conn)
-                if meta and meta != expected:
+                if meta and any(meta.get(k) != v for k, v in expected.items()):
                     conn.close()
                     raise sqlite3.DatabaseError("index metadata mismatch")
                 return cls._initialise(conn, path, expected)
@@ -272,7 +272,20 @@ class IndexStore:
             )
             return excess
 
+    def set_meta(self, key: str, value: str) -> None:
+        with self._lock, self._conn:
+            self._conn.execute(
+                "INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)", (key, value)
+            )
+
     # --- reads ---------------------------------------------------------
+
+    def get_meta(self, key: str) -> str | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT value FROM meta WHERE key = ?", (key,)
+            ).fetchone()
+        return row[0] if row else None
 
     def window(
         self, since: datetime, until: datetime, limit: int
