@@ -176,3 +176,34 @@ async def test_resolve_ordinal_unresolved(temp_git_repo):
     )
     assert res["resolved_from"] == "reflog_ordinal_unresolved"
     assert res["confidence"] == 0.4
+
+
+async def test_reflog_event_uses_reflog_time_not_commit_time(temp_git_repo):
+    import os
+    import subprocess
+
+    env = {**os.environ, "GIT_COMMITTER_DATE": "2020-01-01T00:00:00Z"}
+    subprocess.run(
+        ["git", "commit", "--allow-empty", "-m", "old"],
+        cwd=temp_git_repo, env=env, check=True, capture_output=True,
+    )
+    env["GIT_COMMITTER_DATE"] = "2024-06-01T12:00:00Z"
+    subprocess.run(
+        ["git", "checkout", "-b", "later"],
+        cwd=temp_git_repo, env=env, check=True, capture_output=True,
+    )
+    events = await GitTemporalProvider(str(temp_git_repo)).events()
+    checkout = next(
+        e for e in events if e["type"] == "reflog" and e.get("action") == "checkout"
+    )
+    assert checkout["timestamp"].startswith("2024-06-01T12:00:00")
+
+
+def test_reflog_selector_timestamp():
+    from git_telemetry_mcp.temporal import reflog_selector_timestamp
+
+    parsed = reflog_selector_timestamp("HEAD@{2024-06-01T12:00:00+02:00}")
+    assert parsed is not None
+    assert parsed.isoformat() == "2024-06-01T12:00:00+02:00"
+    assert reflog_selector_timestamp("HEAD@{3}") is None
+    assert reflog_selector_timestamp("garbage") is None

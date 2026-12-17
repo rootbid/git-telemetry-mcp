@@ -278,6 +278,24 @@ def _parse_timestamp(value: str) -> datetime | None:
     return parsed if parsed.tzinfo else parsed.replace(tzinfo=UTC)
 
 
+_SELECTOR_DATE_RE = re.compile(r"@\{([^{}]+)\}$")
+
+
+def reflog_selector_timestamp(selector: str) -> datetime | None:
+    """Return the entry time from a date-style selector such as ``HEAD@{<iso>}``.
+
+    The reflog entry time is when the ref moved (a checkout, reset or commit).
+    It differs from the target commit's own date whenever an old commit is
+    revisited, so reflog events must use it rather than ``%cI``.
+    """
+    if not isinstance(selector, str):
+        return None
+    match = _SELECTOR_DATE_RE.search(selector)
+    if match is None or match.group(1).isdigit():
+        return None
+    return _parse_timestamp(match.group(1))
+
+
 def _event(
     event_type: str,
     timestamp: datetime,
@@ -356,7 +374,7 @@ class GitTemporalProvider:
                 "list",
                 f"--max-count={_MAX_EVENTS}",
                 "--date=iso-strict",
-                "--format=%H%x00%ct%x00%cI%x00%gs",
+                "--format=%H%x00%gd%x00%cI%x00%gs",
             ),
             _run_git(
                 self.repo_path,
@@ -373,7 +391,7 @@ class GitTemporalProvider:
             if len(parts) != 4:
                 continue
             sha, selector, message, iso = parts
-            timestamp = _parse_timestamp(iso)
+            timestamp = reflog_selector_timestamp(selector) or _parse_timestamp(iso)
             if timestamp is None:
                 continue
             events.append(
@@ -410,8 +428,8 @@ class GitTemporalProvider:
             parts = line.split("\x00", 3)
             if len(parts) != 4:
                 continue
-            sha, _epoch, iso, message = parts
-            timestamp = _parse_timestamp(iso)
+            sha, selector, iso, message = parts
+            timestamp = reflog_selector_timestamp(selector) or _parse_timestamp(iso)
             if timestamp is not None:
                 events.append(_event("stash", timestamp, anchor=sha, sha=sha[:12], message=message))
 

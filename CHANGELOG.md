@@ -7,6 +7,10 @@ identifier so the history remains auditable against Git.
 
 ### Fixes
 
+- Reflog and stash events are timestamped with the time the ref moved, not
+  the target commit's date. Checking out an old branch was reported at that
+  branch's last commit date, so `git_timeline` and session windows placed
+  checkouts and resets in the wrong time range.
 - `stash_and_isolate` rewrote the working tree without the
   `GIT_TELEMETRY_ENABLE_DESTRUCTIVE` opt-in that `safe_git_reset` and
   `safe_git_checkout` require, although it is annotated `destructiveHint`.
