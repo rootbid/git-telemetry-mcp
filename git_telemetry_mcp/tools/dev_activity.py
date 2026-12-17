@@ -118,14 +118,26 @@ def _detect_history_file() -> str | None:
     return None
 
 
-def _read_history(path: Path) -> tuple[list[str], bool]:
-    """Read at most the configured byte budget, returning lines and truncation state."""
-    limit = _history_max_bytes()
+def read_history_tail(path: Path, limit: int) -> tuple[bytes, bool]:
+    """Return at most ``limit`` bytes from the end of ``path``.
+
+    History files are append-only, so the newest commands, the ones a time
+    window asks about, are at the end. When the file is larger than the
+    budget, the partial first line of the tail is dropped.
+    """
     with path.open("rb") as stream:
-        raw = stream.read(limit + 1)
-    truncated = len(raw) > limit
-    if truncated:
-        raw = raw[:limit]
+        size = os.fstat(stream.fileno()).st_size
+        if size <= limit:
+            return stream.read(limit), False
+        stream.seek(size - limit)
+        raw = stream.read(limit)
+    newline = raw.find(b"\n")
+    return (raw[newline + 1 :] if newline >= 0 else b""), True
+
+
+def _read_history(path: Path) -> tuple[list[str], bool]:
+    """Read the newest bytes within the budget, returning lines and truncation state."""
+    raw, truncated = read_history_tail(path, _history_max_bytes())
     return raw.decode(errors="replace").splitlines(), truncated
 
 
@@ -182,6 +194,12 @@ async def _git_timestamps(
     return since_ts, until_ts
 
 
+def _history_index_enabled() -> bool:
+    from git_telemetry_mcp.index.registry import index_enabled
+
+    return index_enabled()
+
+
 async def dev_activity(arguments: dict) -> str:
     since_input = arguments["since"]
     until_input = arguments.get("until")
@@ -208,28 +226,42 @@ async def dev_activity(arguments: dict) -> str:
 
     since_ts, until_ts = await _git_timestamps(repo_path, since, until)
 
-    shell_commands: list[dict] = []
+    shown_commands: list[dict] = []
+    command_count = 0
     history_precision_warning: str | None = None
     history_bytes_truncated = False
+    has_timestamps = True
     if history_file is not None:
         try:
-            content, history_bytes_truncated = _read_history(history_file)
-            if history_file.name == ".zsh_history":
-                shell_commands = _parse_zsh_history(content, since_ts, until_ts)
-            else:  # Assume bash history if not zsh.
-                bash_has_timestamps = any(
-                    line.startswith("#") and line[1:].strip().isdigit()
-                    for line in content
+            if _history_index_enabled():
+                from git_telemetry_mcp.index.history import history_commands
+
+                window = await asyncio.to_thread(
+                    history_commands, history_file, since_ts, until_ts
                 )
-                if not bash_has_timestamps:
-                    history_precision_warning = (
-                        "Bash history may lack precise timestamps. "
-                        "Consider setting HISTTIMEFORMAT in your .bashrc for better accuracy."
+                shown_commands, command_count = window.commands, window.total
+                history_bytes_truncated = window.truncated
+                has_timestamps = window.has_timestamps
+            else:
+                content, history_bytes_truncated = _read_history(history_file)
+                if history_file.name == ".zsh_history":
+                    shell_commands = _parse_zsh_history(content, since_ts, until_ts)
+                else:  # Assume bash history if not zsh.
+                    has_timestamps = any(
+                        line.startswith("#") and line[1:].strip().isdigit()
+                        for line in content
                     )
-                shell_commands = _parse_bash_history(content, since_ts, until_ts)
+                    shell_commands = _parse_bash_history(content, since_ts, until_ts)
+                shown_commands, command_count = shell_commands[-50:], len(shell_commands)
+            if history_file.name != ".zsh_history" and not has_timestamps:
+                history_precision_warning = (
+                    "Bash history may lack precise timestamps. "
+                    "Consider setting HISTTIMEFORMAT in your .bashrc for better accuracy."
+                )
         except (OSError, PermissionError):
             history_file = None
             history_error = "Unable to read history file"
+            shown_commands, command_count = [], 0
 
     # Get git log for same period.
     log_cmd = [
@@ -263,10 +295,10 @@ async def dev_activity(arguments: dict) -> str:
 
     result: dict[str, object] = {
         "range": {"since": since, "until": until, **range_warning(resolved)},
-        "shell_commands": shell_commands[-50:],  # cap to avoid huge payloads
+        "shell_commands": shown_commands,  # newest 50, to avoid huge payloads
         "git_events": git_events,
         "summary": (
-            f"{len(shell_commands)} shell commands, {len(git_events)} git events "
+            f"{command_count} shell commands, {len(git_events)} git events "
             "in range"
         ),
     }

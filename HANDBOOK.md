@@ -62,6 +62,7 @@ git_telemetry_mcp/
 - **How it stays current:** before each query, appended reflog lines are read directly from `.git/logs/` (no subprocess). Commits and branches are re-read only when refs change, and only commits the index has not seen are fetched. Rewritten reflogs (`git reflog expire`, `gc`, deleted branches) are re-ingested.
 - **Never authoritative:** the index is a cache. Deleting it, or a corrupt file, a schema upgrade or a change to `GIT_TELEMETRY_EXCLUDE_PATTERNS`, rebuilds it on the next call with identical results. Any failure falls back to running `git` directly. Reftable repositories always use the fallback.
 - **`data._meta`** on these tools reports `index` (`warm`, `cold`, `unavailable` or `disabled`) and `truncated` (`true` when more than 10,000 events matched and only the newest were returned).
+- **Shell history** used by `dev_activity` is indexed in memory only and never written to disk. Appended commands are parsed once per server process.
 - **Wiping it:** stop the server and delete the index directory.
 
 | Variable | Default | Effect |
@@ -267,7 +268,7 @@ History access is intentionally narrow. `shell_history_path` must resolve to a
 regular file beneath one of the path-separated directories in
 `GIT_TELEMETRY_ALLOWED_HISTORY_ROOTS`, or to a detected history file under the
 server process user's home directory. Reads are capped at one MiB by default;
-`GIT_TELEMETRY_MAX_HISTORY_BYTES` can lower the limit. Rejected paths are not
+`GIT_TELEMETRY_MAX_HISTORY_BYTES` can lower the limit; when a history is larger, its newest bytes are read. Rejected paths are not
 echoed, and successful `history_file` output is passed through serializer path
 scrubbing.
 

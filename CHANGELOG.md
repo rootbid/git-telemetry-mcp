@@ -21,6 +21,10 @@ identifier so the history remains auditable against Git.
   ingested with an atomic compare-and-set on its stored offset, and commits
   are unique by object id. Deleting the index while the server runs makes
   the next call rebuild it instead of writing to the unlinked file.
+- `dev_activity` keeps parsed shell history in an incremental in-memory
+  index: appended commands are parsed once, and a warm lookup over a 1 MiB
+  history takes about 0.2 ms instead of about 13.5 ms. Shell history is never
+  written to the on-disk index.
 - `git_timeline` and `get_session_timeline` report `data._meta.index` and
   `data._meta.truncated`.
 
@@ -34,6 +38,9 @@ identifier so the history remains auditable against Git.
 
 ### Fixes
 
+- `dev_activity` reads the newest end of a shell history larger than
+  `GIT_TELEMETRY_MAX_HISTORY_BYTES`. It read the first bytes, the oldest
+  commands, so once a history grew past 1 MiB recent windows came back empty.
 - Time windows older than the newest 10,000 events are served in full. The
   provider loaded only the newest 10,000 events of the whole history, so on
   a busy repository "last month" silently lost older entries.

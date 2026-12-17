@@ -72,7 +72,9 @@ async def test_history_read_is_byte_bounded_and_reports_partial_result(
     allowed.mkdir()
     history = allowed / ".zsh_history"
     now = int(time.time())
-    history.write_text(f": {now}:0;first-command\n" + "x" * 200)
+    # The byte budget keeps the newest end of the file: recent commands are
+    # what a time window asks for.
+    history.write_text(f": {now - 60}:0;old-command\n" + "x" * 200 + f"\n: {now}:0;newest-command\n")
     monkeypatch.setenv("GIT_TELEMETRY_ALLOWED_HISTORY_ROOTS", str(allowed))
     monkeypatch.setenv("GIT_TELEMETRY_MAX_HISTORY_BYTES", "64")
 
@@ -89,7 +91,7 @@ async def test_history_read_is_byte_bounded_and_reports_partial_result(
     data = payload["data"]
     assert data["history_bytes_truncated"] is True
     assert data["shell_commands"]
-    assert data["shell_commands"][0]["command"] == "first-command"
+    assert [c["command"] for c in data["shell_commands"]] == ["newest-command"]
     assert payload["confidence_score"] < 1.0
     assert str(history) not in json.dumps(payload)
 

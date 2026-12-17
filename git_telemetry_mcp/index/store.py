@@ -334,6 +334,14 @@ class IndexStore:
         truncated = len(rows) > limit
         return [json.loads(row[0]) for row in rows[:limit]], truncated
 
+    def count_between(self, since: datetime, until: datetime) -> int:
+        with self._lock:
+            (count,) = self._conn.execute(
+                "SELECT COUNT(*) FROM events WHERE ts >= ? AND ts <= ?",
+                (_epoch(since), _epoch(until)),
+            ).fetchone()
+        return int(count)
+
     def _nth(self, where: str, params: tuple[Any, ...], n: int) -> dict[str, Any] | None:
         if n < 1:
             return None
