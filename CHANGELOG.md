@@ -5,6 +5,14 @@ identifier so the history remains auditable against Git.
 
 ## [Unreleased]
 
+### Performance
+
+- The serializer gate memoizes scrubbing of short strings (up to 512
+  characters, 32k entries per pattern set). Reflog messages and branch names
+  repeat heavily, so a 100k-entry repo's `git_timeline` dropped from about
+  990 ms to about 110 ms, and a `get_temporal_snapshot` cache hit from about
+  900 ms to about 70 ms. Every payload still passes the scrubber.
+
 ### Fixes
 
 - Reflog and stash events are timestamped with the time the ref moved, not

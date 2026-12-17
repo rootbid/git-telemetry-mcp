@@ -282,6 +282,23 @@ def _scrub_key(
     return _scrub_resolved(key, secret_patterns, include_pii, include_paths)
 
 
+# Telemetry payloads repeat the same short strings heavily (reflog messages,
+# branch names, action labels), both within one payload and across calls.
+# Memoizing them keeps the serializer gate in place while removing most of
+# its cost. Long strings (diffs, file bodies) are rarely repeated and would
+# make the cache's memory unbounded in practice, so they skip it.
+_MEMO_MAX_LENGTH = 512
+_MEMO_SIZE = 32768
+
+
+@lru_cache(maxsize=_MEMO_SIZE)
+def _scrub_value(
+    text: str, secret_patterns: tuple[str, ...], include_pii: bool, include_paths: bool
+) -> str:
+    """Memoized scrub for short string values."""
+    return _scrub_resolved(text, secret_patterns, include_pii, include_paths)
+
+
 _SENSITIVE_FIELD_NAMES = frozenset(
     {
         "token",
@@ -361,6 +378,8 @@ def _scrub_data_resolved(
     data: Any, secret_patterns: tuple[str, ...], include_pii: bool, include_paths: bool
 ) -> Any:
     if isinstance(data, str):
+        if len(data) <= _MEMO_MAX_LENGTH:
+            return _scrub_value(data, secret_patterns, include_pii, include_paths)
         return _scrub_resolved(data, secret_patterns, include_pii, include_paths)
     if isinstance(data, dict):
         scrubbed_data = {}
