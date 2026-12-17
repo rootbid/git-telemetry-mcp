@@ -178,20 +178,17 @@ async def test_resolve_ordinal_unresolved(temp_git_repo):
     assert res["confidence"] == 0.4
 
 
-async def test_reflog_event_uses_reflog_time_not_commit_time(temp_git_repo):
+def _git_at(repo, date: str, *args: str) -> None:
     import os
     import subprocess
 
-    env = {**os.environ, "GIT_COMMITTER_DATE": "2020-01-01T00:00:00Z"}
-    subprocess.run(
-        ["git", "commit", "--allow-empty", "-m", "old"],
-        cwd=temp_git_repo, env=env, check=True, capture_output=True,
-    )
-    env["GIT_COMMITTER_DATE"] = "2024-06-01T12:00:00Z"
-    subprocess.run(
-        ["git", "checkout", "-b", "later"],
-        cwd=temp_git_repo, env=env, check=True, capture_output=True,
-    )
+    env = {**os.environ, "GIT_COMMITTER_DATE": date}
+    subprocess.run(["git", *args], cwd=repo, env=env, check=True, capture_output=True)
+
+
+async def test_reflog_event_uses_reflog_time_not_commit_time(temp_git_repo):
+    _git_at(temp_git_repo, "2020-01-01T00:00:00Z", "commit", "--allow-empty", "-m", "old")
+    _git_at(temp_git_repo, "2024-06-01T12:00:00Z", "checkout", "-b", "later")
     events = await GitTemporalProvider(str(temp_git_repo)).events()
     checkout = next(
         e for e in events if e["type"] == "reflog" and e.get("action") == "checkout"
