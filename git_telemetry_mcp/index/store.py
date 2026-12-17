@@ -1,0 +1,336 @@
+"""SQLite event store behind the Phase 3 index.
+
+The store is derivable acceleration, never authoritative state: anything
+unexpected (a corrupt file, another schema version, a different scrub
+configuration) deletes it and starts empty, and the next sync refills it.
+
+Every row is scrubbed before it is written (``make_event_row``), so the file
+never holds text the serializer gate would have redacted.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import sqlite3
+import stat
+import threading
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+from git_telemetry_mcp.privacy import scrub_data
+
+__all__ = ["SCHEMA_VERSION", "EventRow", "IndexStore", "SourceState", "make_event_row"]
+
+SCHEMA_VERSION = "1"
+
+_SCHEMA = """
+CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS sources (
+    path TEXT PRIMARY KEY,
+    inode INTEGER NOT NULL,
+    size INTEGER NOT NULL,
+    mtime_ns INTEGER NOT NULL,
+    offset INTEGER NOT NULL,
+    head_hash TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS events (
+    id INTEGER PRIMARY KEY,
+    ts REAL NOT NULL,
+    type TEXT NOT NULL,
+    source TEXT NOT NULL,
+    seq INTEGER NOT NULL,
+    action TEXT,
+    key TEXT,
+    payload TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS events_ts ON events (ts DESC, seq DESC, id DESC);
+CREATE INDEX IF NOT EXISTS events_action ON events (type, action, ts DESC, seq DESC, id DESC);
+CREATE INDEX IF NOT EXISTS events_source ON events (source);
+CREATE INDEX IF NOT EXISTS events_key ON events (type, key);
+"""
+
+_ORDER = "ORDER BY ts DESC, seq DESC, id DESC"
+
+
+@dataclass(frozen=True)
+class EventRow:
+    ts: float
+    type: str
+    source: str
+    seq: int
+    action: str | None
+    key: str | None
+    payload: dict[str, Any]
+
+
+@dataclass(frozen=True)
+class SourceState:
+    """How far an append-only file has been ingested.
+
+    ``head_hash`` fingerprints the file's first bytes so an in-place rewrite
+    that happens to grow past ``offset`` is still detected.
+    """
+
+    path: str
+    inode: int
+    size: int
+    mtime_ns: int
+    offset: int
+    head_hash: str
+
+
+def make_event_row(event: dict[str, Any], *, source: str, seq: int) -> EventRow:
+    """Scrub ``event`` exactly as the serializer gate would, then wrap it.
+
+    This is the only way sync code builds rows, so nothing unscrubbed reaches
+    disk. ``key`` holds a commit's full object id (hex, never secret) so the
+    commit set can be diffed incrementally; other types store no raw key.
+    """
+    ts = datetime.fromisoformat(event["timestamp"]).timestamp()
+    key = event.get("anchor") if event.get("type") == "commit" else None
+    scrubbed = scrub_data(event, include_paths=True)
+    return EventRow(
+        ts=ts,
+        type=str(event["type"]),
+        source=source,
+        seq=seq,
+        action=scrubbed.get("action"),
+        key=key,
+        payload=scrubbed,
+    )
+
+
+def _secure_directory(directory: Path) -> None:
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    info = directory.lstat()
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+        raise OSError(f"index directory is not a real directory: {directory}")
+    if info.st_uid != os.getuid():
+        raise OSError("index directory is owned by another user")
+    if stat.S_IMODE(info.st_mode) != 0o700:
+        directory.chmod(0o700)
+
+
+def _secure_file(path: Path) -> None:
+    """Create ``path`` 0600 before SQLite opens it; SQLite copies the mode to
+    its -wal and -shm companions."""
+    try:
+        fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+        os.close(fd)
+    except FileExistsError:
+        info = path.lstat()
+        if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+            raise OSError(f"index file is not a regular file: {path}") from None
+        if stat.S_IMODE(info.st_mode) != 0o600:
+            path.chmod(0o600)
+
+
+def _remove_database(path: Path) -> None:
+    for suffix in ("", "-wal", "-shm", "-journal"):
+        try:
+            Path(f"{path}{suffix}").unlink()
+        except FileNotFoundError:
+            pass
+
+
+class IndexStore:
+    """Thread-safe wrapper over one SQLite file (or ``:memory:``)."""
+
+    def __init__(self, conn: sqlite3.Connection, path: Path | None) -> None:
+        self._conn = conn
+        self._lock = threading.Lock()
+        self.path = path
+
+    @property
+    def persistent(self) -> bool:
+        return self.path is not None
+
+    # --- lifecycle -----------------------------------------------------
+
+    @classmethod
+    def open(
+        cls, path: Path | None, *, git_dir: str, scrub_fingerprint: str
+    ) -> IndexStore:
+        expected = {
+            "schema_version": SCHEMA_VERSION,
+            "git_dir": git_dir,
+            "scrub_fingerprint": scrub_fingerprint,
+        }
+        if path is None:
+            return cls._initialise(cls._connect(":memory:"), None, expected)
+        _secure_directory(path.parent)
+        for attempt in range(2):
+            _secure_file(path)
+            try:
+                conn = cls._connect(str(path))
+                meta = cls._read_meta(conn)
+                if meta and meta != expected:
+                    conn.close()
+                    raise sqlite3.DatabaseError("index metadata mismatch")
+                return cls._initialise(conn, path, expected)
+            except sqlite3.DatabaseError:
+                if attempt:
+                    raise
+                _remove_database(path)
+        raise AssertionError("unreachable")
+
+    @staticmethod
+    def _connect(target: str) -> sqlite3.Connection:
+        conn = sqlite3.connect(target, check_same_thread=False, isolation_level=None)
+        conn.execute("PRAGMA busy_timeout=2000")
+        if target != ":memory:":
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("PRAGMA synchronous=NORMAL")
+        return conn
+
+    @staticmethod
+    def _read_meta(conn: sqlite3.Connection) -> dict[str, str]:
+        exists = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='meta'"
+        ).fetchone()
+        if not exists:
+            return {}
+        return dict(conn.execute("SELECT key, value FROM meta").fetchall())
+
+    @classmethod
+    def _initialise(
+        cls, conn: sqlite3.Connection, path: Path | None, meta: dict[str, str]
+    ) -> IndexStore:
+        conn.executescript(_SCHEMA)
+        conn.executemany(
+            "INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)", meta.items()
+        )
+        return cls(conn, path)
+
+    def close(self) -> None:
+        with self._lock:
+            self._conn.close()
+
+    # --- writes --------------------------------------------------------
+
+    def _insert(self, rows: list[EventRow]) -> None:
+        self._conn.executemany(
+            "INSERT INTO events (ts, type, source, seq, action, key, payload)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?)",
+            [
+                (r.ts, r.type, r.source, r.seq, r.action, r.key,
+                 json.dumps(r.payload, separators=(",", ":")))
+                for r in rows
+            ],
+        )
+
+    def upsert_events(self, rows: list[EventRow]) -> None:
+        if not rows:
+            return
+        with self._lock, self._conn:
+            self._conn.execute("BEGIN IMMEDIATE")
+            self._insert(rows)
+
+    def delete_source(self, source: str) -> None:
+        with self._lock, self._conn:
+            self._conn.execute("BEGIN IMMEDIATE")
+            self._conn.execute("DELETE FROM events WHERE source = ?", (source,))
+            self._conn.execute("DELETE FROM sources WHERE path = ?", (source,))
+
+    def replace_type(self, type_: str, rows: list[EventRow]) -> None:
+        with self._lock, self._conn:
+            self._conn.execute("BEGIN IMMEDIATE")
+            self._conn.execute("DELETE FROM events WHERE type = ?", (type_,))
+            self._insert(rows)
+
+    def delete_keys(self, type_: str, keys: set[str]) -> None:
+        if not keys:
+            return
+        with self._lock, self._conn:
+            self._conn.execute("BEGIN IMMEDIATE")
+            self._conn.executemany(
+                "DELETE FROM events WHERE type = ? AND key = ?",
+                [(type_, key) for key in keys],
+            )
+
+    def put_source(self, state: SourceState) -> None:
+        with self._lock, self._conn:
+            self._conn.execute(
+                "INSERT OR REPLACE INTO sources VALUES (?, ?, ?, ?, ?, ?)",
+                (state.path, state.inode, state.size, state.mtime_ns, state.offset, state.head_hash),
+            )
+
+    def trim(self, max_events: int) -> int:
+        with self._lock, self._conn:
+            self._conn.execute("BEGIN IMMEDIATE")
+            (count,) = self._conn.execute("SELECT COUNT(*) FROM events").fetchone()
+            excess = count - max(0, max_events)
+            if excess <= 0:
+                return 0
+            self._conn.execute(
+                "DELETE FROM events WHERE id IN"
+                " (SELECT id FROM events ORDER BY ts ASC, seq ASC, id ASC LIMIT ?)",
+                (excess,),
+            )
+            return excess
+
+    # --- reads ---------------------------------------------------------
+
+    def window(
+        self, since: datetime, until: datetime, limit: int
+    ) -> tuple[list[dict[str, Any]], bool]:
+        """Events with ``since <= ts <= until``, newest first, at most ``limit``."""
+        with self._lock:
+            rows = self._conn.execute(
+                f"SELECT payload FROM events WHERE ts >= ? AND ts <= ? {_ORDER} LIMIT ?",
+                (_epoch(since), _epoch(until), max(0, limit) + 1),
+            ).fetchall()
+        truncated = len(rows) > limit
+        return [json.loads(row[0]) for row in rows[:limit]], truncated
+
+    def _nth(self, where: str, params: tuple[Any, ...], n: int) -> dict[str, Any] | None:
+        if n < 1:
+            return None
+        with self._lock:
+            row = self._conn.execute(
+                f"SELECT payload FROM events WHERE {where} {_ORDER} LIMIT 1 OFFSET ?",
+                (*params, n - 1),
+            ).fetchone()
+        return json.loads(row[0]) if row else None
+
+    def nth_reflog(self, action: str, n: int) -> dict[str, Any] | None:
+        return self._nth("type = 'reflog' AND action = ?", (action,), n)
+
+    def nth_commit(self, n: int) -> dict[str, Any] | None:
+        return self._nth("type = 'commit'", (), n)
+
+    def keys_of_type(self, type_: str) -> set[str]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT key FROM events WHERE type = ? AND key IS NOT NULL", (type_,)
+            ).fetchall()
+        return {row[0] for row in rows}
+
+    def get_source(self, path: str) -> SourceState | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM sources WHERE path = ?", (path,)
+            ).fetchone()
+        return SourceState(*row) if row else None
+
+    def sources(self) -> dict[str, SourceState]:
+        with self._lock:
+            rows = self._conn.execute("SELECT * FROM sources").fetchall()
+        return {row[0]: SourceState(*row) for row in rows}
+
+    def stats(self) -> dict[str, int]:
+        with self._lock:
+            (rows,) = self._conn.execute("SELECT COUNT(*) FROM events").fetchone()
+            (sources,) = self._conn.execute("SELECT COUNT(*) FROM sources").fetchone()
+            (pages,) = self._conn.execute("PRAGMA page_count").fetchone()
+            (page_size,) = self._conn.execute("PRAGMA page_size").fetchone()
+        return {"rows": rows, "sources": sources, "bytes": pages * page_size}
+
+
+def _epoch(value: datetime) -> float:
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=UTC)
+    return value.timestamp()

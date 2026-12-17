@@ -1,5 +1,6 @@
 """Privacy scrubber for redacting secrets, keys, tokens, and optional PII."""
 
+import hashlib
 import os
 import re
 from functools import lru_cache
@@ -187,6 +188,17 @@ def _normalise_patterns_cached(
             raw_patterns.append(pattern)
             seen.add(pattern)
     return tuple(raw_patterns)
+
+
+def scrub_fingerprint() -> str:
+    """Identify the at-rest scrub configuration (secret patterns + paths).
+
+    Persisted indexes store text scrubbed under this configuration; when it
+    changes (for example a new ``GIT_TELEMETRY_EXCLUDE_PATTERNS`` entry), the
+    index must be rebuilt so newly secret text is not kept on disk.
+    """
+    material = "\0".join(_normalise_patterns(None)) + "\0include_paths=1"
+    return hashlib.sha256(material.encode("utf-8")).hexdigest()
 
 
 def get_compiled_patterns(
