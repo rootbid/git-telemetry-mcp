@@ -3,9 +3,9 @@
 import re
 from datetime import UTC, datetime, timedelta
 
+from git_telemetry_mcp.index.registry import provider_for
 from git_telemetry_mcp.schema import serialize_telemetry_payload
 from git_telemetry_mcp.temporal import (
-    GitTemporalProvider,
     range_warning,
     resolve_time_bounds,
 )
@@ -73,7 +73,7 @@ async def git_timeline(arguments: dict) -> str:
     since_input = arguments["since"]
     until_input = arguments.get("until")
     repo_path = arguments.get("repo_path", ".")
-    provider = GitTemporalProvider(repo_path)
+    provider = await provider_for(repo_path)
     resolved = await resolve_time_bounds(
         since_input, until_input, repo_path=repo_path, provider=provider
     )
@@ -81,13 +81,7 @@ async def git_timeline(arguments: dict) -> str:
     until = resolved["until"]
     since_dt = datetime.fromisoformat(since)
     until_dt = datetime.fromisoformat(until)
-    indexed_events = await provider.events()
-
-    def in_window(event: dict) -> bool:
-        event_dt = datetime.fromisoformat(event["timestamp"])
-        return since_dt <= event_dt <= until_dt
-
-    selected = [event for event in indexed_events if in_window(event)]
+    selected, truncated = await provider.events_between(since_dt, until_dt)
     reflog_entries = [
         {
             "sha": event.get("sha", "")[:8],
@@ -135,6 +129,7 @@ async def git_timeline(arguments: dict) -> str:
         "reflog": reflog_entries,
         "commits": commits,
         "summary": f"{len(reflog_entries)} reflog entries, {len(commits)} commits",
+        "_meta": {"index": provider.index_state, "truncated": truncated},
     }
     confidence = float(resolved["confidence"])
     if reflog_warning:

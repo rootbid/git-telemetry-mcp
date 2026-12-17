@@ -125,3 +125,13 @@ def fake_shell_history(tmp_path: Path) -> Path:
 def destructive_enabled(monkeypatch: pytest.MonkeyPatch) -> None:
     """Simulate an operator opting in to destructive tools for one test."""
     monkeypatch.setenv("GIT_TELEMETRY_ENABLE_DESTRUCTIVE", "1")
+
+
+@pytest.fixture(autouse=True)
+def _isolated_index(tmp_path_factory, monkeypatch):
+    """Keep every test's Phase 3 index out of the real cache directory."""
+    monkeypatch.setenv("GIT_TELEMETRY_INDEX_DIR", str(tmp_path_factory.mktemp("index")))
+    yield
+    from git_telemetry_mcp.index import registry
+
+    registry.reset()

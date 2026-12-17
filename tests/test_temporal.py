@@ -204,3 +204,19 @@ def test_reflog_selector_timestamp():
     assert parsed.isoformat() == "2024-06-01T12:00:00+02:00"
     assert reflog_selector_timestamp("HEAD@{3}") is None
     assert reflog_selector_timestamp("garbage") is None
+
+
+async def test_reflog_ordinal_counts_each_head_movement_once(temp_git_repo):
+    # A reset on a branch is logged in both HEAD's and the branch's reflog.
+    # "2 resets ago" must be the earlier reset, not the branch-log copy of
+    # the latest one.
+    _git_at(temp_git_repo, "2024-01-01T00:00:00Z", "commit", "--allow-empty", "-m", "a")
+    _git_at(temp_git_repo, "2024-01-02T00:00:00Z", "reset", "-q", "HEAD~1")
+    _git_at(temp_git_repo, "2024-01-03T00:00:00Z", "commit", "--allow-empty", "-m", "b")
+    _git_at(temp_git_repo, "2024-01-04T00:00:00Z", "reset", "-q", "HEAD~1")
+    provider = GitTemporalProvider(str(temp_git_repo))
+    latest = await provider.ordinal(1, "reset")
+    earlier = await provider.ordinal(2, "reset")
+    assert latest["selector"].startswith("HEAD@{2024-01-04")
+    assert earlier["selector"].startswith("HEAD@{2024-01-02")
+    assert await provider.ordinal(3, "reset") is None

@@ -1,0 +1,192 @@
+"""Choose the chronology source for a repository: the index when it can be
+used, otherwise ``GitTemporalProvider``.
+
+The index is acceleration only. Any failure to open, sync or read it is
+logged once per repository and answered from git directly, so a broken cache
+can slow a request down but never fail it.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import hashlib
+import logging
+import os
+import sqlite3
+from collections import OrderedDict
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from git_telemetry_mcp.index.provider import IndexedTemporalProvider
+from git_telemetry_mcp.index.store import IndexStore
+from git_telemetry_mcp.index.sync import (
+    RepoLayout,
+    SyncReport,
+    discover_layout,
+    head_source_key,
+    sync,
+)
+from git_telemetry_mcp.privacy import scrub_fingerprint
+from git_telemetry_mcp.temporal import GitTemporalProvider, TemporalProvider
+
+__all__ = [
+    "health",
+    "index_dir",
+    "index_enabled",
+    "index_path",
+    "provider_for",
+    "reset",
+]
+
+logger = logging.getLogger(__name__)
+
+_DEFAULT_MAX_REPOS = 8
+_DEFAULT_MAX_EVENTS = 200_000
+
+
+@dataclass
+class _Entry:
+    layout: RepoLayout
+    store: IndexStore
+    lock: asyncio.Lock | None = None
+    lock_loop: asyncio.AbstractEventLoop | None = None
+    last_report: SyncReport | None = None
+    extras: dict[str, object] = field(default_factory=dict)
+
+    def lock_for_running_loop(self) -> asyncio.Lock:
+        # asyncio locks bind to one event loop; tests and embedders may run
+        # several loops over the life of the process.
+        loop = asyncio.get_running_loop()
+        if self.lock is None or self.lock_loop is not loop:
+            self.lock, self.lock_loop = asyncio.Lock(), loop
+        return self.lock
+
+
+_ENTRIES: OrderedDict[str, _Entry] = OrderedDict()
+_WARNED: set[str] = set()
+
+
+def _env_flag(name: str, default: bool = True) -> bool:
+    value = os.getenv(name)
+    if value is None or not value.strip():
+        return default
+    return value.strip().lower() not in {"0", "false", "no", "off"}
+
+
+def _env_int(name: str, default: int, minimum: int = 1) -> int:
+    try:
+        return max(minimum, int(os.getenv(name, "")))
+    except ValueError:
+        return default
+
+
+def index_enabled() -> bool:
+    return _env_flag("GIT_TELEMETRY_INDEX")
+
+
+def index_dir() -> Path:
+    configured = os.getenv("GIT_TELEMETRY_INDEX_DIR", "").strip()
+    if configured:
+        return Path(configured).expanduser()
+    cache = os.getenv("XDG_CACHE_HOME", "").strip()
+    base = Path(cache).expanduser() if cache else Path.home() / ".cache"
+    return base / "git-telemetry-mcp" / "index"
+
+
+def index_path(git_dir: Path) -> Path:
+    digest = hashlib.sha256(os.path.realpath(git_dir).encode("utf-8")).hexdigest()
+    return index_dir() / f"{digest[:32]}.sqlite3"
+
+
+def _open_store(layout: RepoLayout) -> IndexStore:
+    fingerprint = scrub_fingerprint()
+    try:
+        return IndexStore.open(
+            index_path(layout.git_dir), git_dir=str(layout.git_dir), scrub_fingerprint=fingerprint
+        )
+    except Exception as exc:  # noqa: BLE001 - unwritable/hostile cache dir: use memory
+        _warn_once(str(layout.git_dir), f"index file unavailable ({exc}); using memory")
+        return IndexStore.open(None, git_dir=str(layout.git_dir), scrub_fingerprint=fingerprint)
+
+
+async def _entry_for(layout: RepoLayout) -> _Entry:
+    key = os.path.realpath(layout.git_dir)
+    entry = _ENTRIES.get(key)
+    if entry is None:
+        store = await asyncio.to_thread(_open_store, layout)
+        entry = _Entry(layout=layout, store=store)
+        _ENTRIES[key] = entry
+        limit = _env_int("GIT_TELEMETRY_INDEX_MAX_REPOS", _DEFAULT_MAX_REPOS)
+        while len(_ENTRIES) > limit:
+            # Not closed here: a request may still hold the store. The
+            # connection closes when the last reference goes away.
+            _ENTRIES.popitem(last=False)
+    else:
+        _ENTRIES.move_to_end(key)
+    return entry
+
+
+def _warn_once(key: str, message: str) -> None:
+    if key in _WARNED:
+        return
+    _WARNED.add(key)
+    logger.warning("git-telemetry index: %s", message)
+
+
+def _fallback(repo_path: str, state: str) -> GitTemporalProvider:
+    provider = GitTemporalProvider(repo_path)
+    provider.index_state = state
+    return provider
+
+
+async def provider_for(repo_path: str) -> TemporalProvider:
+    """Return a synced index provider, or the subprocess provider."""
+    if not index_enabled():
+        return _fallback(repo_path, "disabled")
+    layout: RepoLayout | None = None
+    try:
+        layout = await discover_layout(repo_path)
+        if layout is None or layout.reftable:
+            return _fallback(repo_path, "unavailable")
+        entry = await _entry_for(layout)
+        async with entry.lock_for_running_loop():
+            report = await sync(
+                entry.store,
+                layout,
+                max_events=_env_int("GIT_TELEMETRY_INDEX_MAX_EVENTS", _DEFAULT_MAX_EVENTS, 1000),
+            )
+        entry.last_report = report
+        return IndexedTemporalProvider(
+            repo_path,
+            entry.store,
+            "cold" if report.cold else "warm",
+            head_source=head_source_key(layout),
+        )
+    except Exception as exc:  # noqa: BLE001 - the cache must never fail a request
+        key = str(layout.git_dir) if layout else os.fspath(repo_path)
+        _ENTRIES.pop(os.path.realpath(key), None)
+        _warn_once(key, f"falling back to git ({type(exc).__name__}: {exc})")
+        return _fallback(repo_path, "unavailable")
+
+
+def last_report(repo_path: str) -> SyncReport | None:
+    """Most recent sync report for an already-registered repository."""
+    for entry in _ENTRIES.values():
+        if os.path.realpath(entry.layout.worktree) == os.path.realpath(repo_path):
+            return entry.last_report
+    return None
+
+
+def health() -> dict[str, int]:
+    """Counts only; no paths, so ``/health`` reveals nothing about repos."""
+    return {"repos": len(_ENTRIES), "watchers": 0, "unhealthy": 0}
+
+
+def reset() -> None:
+    """Forget every registered repository (tests, shutdown)."""
+    for entry in _ENTRIES.values():
+        with contextlib.suppress(sqlite3.Error):
+            entry.store.close()
+    _ENTRIES.clear()
+    _WARNED.clear()

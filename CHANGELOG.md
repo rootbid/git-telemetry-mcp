@@ -5,6 +5,21 @@ identifier so the history remains auditable against Git.
 
 ## [Unreleased]
 
+### Features
+
+- Persistent temporal index (Phase 3). `git_timeline`, `get_session_timeline`
+  and ordinal expressions read scrubbed events from a per-repository SQLite
+  file in the user cache directory. Reflog appends are read straight from
+  `.git/logs/`, and commits are re-read only when refs change. On a
+  100k-entry repository, warm p95 latency dropped from 190 ms to 6 ms
+  (`git_timeline`), 223 ms to 9 ms (`get_session_timeline`) and 217 ms to
+  1.4 ms (ordinal resolution). The index is never authoritative: any failure
+  falls back to `git`. New settings: `GIT_TELEMETRY_INDEX`,
+  `GIT_TELEMETRY_INDEX_DIR`, `GIT_TELEMETRY_INDEX_MAX_EVENTS`,
+  `GIT_TELEMETRY_INDEX_MAX_REPOS`.
+- `git_timeline` and `get_session_timeline` report `data._meta.index` and
+  `data._meta.truncated`.
+
 ### Performance
 
 - The serializer gate memoizes scrubbing of short strings (up to 512
@@ -15,6 +30,12 @@ identifier so the history remains auditable against Git.
 
 ### Fixes
 
+- Time windows older than the newest 10,000 events are served in full. The
+  provider loaded only the newest 10,000 events of the whole history, so on
+  a busy repository "last month" silently lost older entries.
+- Ordinal expressions such as "2 resets ago" count each HEAD movement once.
+  A reset, merge or commit on a branch is logged in both HEAD's and the
+  branch's reflog, and both copies were counted.
 - Reflog and stash events are timestamped with the time the ref moved, not
   the target commit's date. Checking out an old branch was reported at that
   branch's last commit date, so `git_timeline` and session windows placed

@@ -116,6 +116,17 @@ TOOLS_REGISTRY: dict[str, dict] = {
                 "commits": {"type": "array"},
                 "summary": {"type": "string"},
                 "reflog_warning": {"type": "string"},
+                "_meta": {
+                    "type": "object",
+                    "properties": {
+                        "index": {
+                            "type": "string",
+                            "enum": ["warm", "cold", "unavailable", "disabled"],
+                        },
+                        "truncated": {"type": "boolean"},
+                    },
+                    "required": ["index", "truncated"],
+                },
             },
             "required": ["range", "reflog", "commits", "summary"],
         },
@@ -262,6 +273,17 @@ TOOLS_REGISTRY: dict[str, dict] = {
                 "recently_modified_files": {"type": "array"},
                 "sessions": {"type": "array"},
                 "summary": {"type": "string"},
+                "_meta": {
+                    "type": "object",
+                    "properties": {
+                        "index": {
+                            "type": "string",
+                            "enum": ["warm", "cold", "unavailable", "disabled"],
+                        },
+                        "truncated": {"type": "boolean"},
+                    },
+                    "required": ["index", "truncated"],
+                },
             },
             "required": ["range", "events", "recently_modified_files", "summary"],
         },

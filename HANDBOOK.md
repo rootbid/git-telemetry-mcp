@@ -53,6 +53,24 @@ git_telemetry_mcp/
     └── compare_checkpoints.py# Multi-checkpoint diff comparison
 ```
 
+### Temporal Index
+
+`git_timeline`, `get_session_timeline` (and the `telemetry://` resources built on it), and ordinal time expressions such as `"3 checkouts ago"` read from a persistent per-repository index instead of re-scanning the reflog with `git` on every call. On a repository with 100k reflog entries, a warm `git_timeline` answers in about 5 ms (p95) instead of about 1 s.
+
+- **What is stored:** reflog, commit, stash and branch events, each scrubbed with the same secret and path patterns as the serializer gate before it is written. Nothing unscrubbed is kept on disk. Every response still passes the serializer gate.
+- **Where:** `${XDG_CACHE_HOME:-~/.cache}/git-telemetry-mcp/index/<hash>.sqlite3`, one file per git directory, in a `0700` directory with `0600` files. Nothing is written into the repository.
+- **How it stays current:** before each query, appended reflog lines are read directly from `.git/logs/` (no subprocess). Commits and branches are re-read only when refs change, and only commits the index has not seen are fetched. Rewritten reflogs (`git reflog expire`, `gc`, deleted branches) are re-ingested.
+- **Never authoritative:** the index is a cache. Deleting it, or a corrupt file, a schema upgrade or a change to `GIT_TELEMETRY_EXCLUDE_PATTERNS`, rebuilds it on the next call with identical results. Any failure falls back to running `git` directly. Reftable repositories always use the fallback.
+- **`data._meta`** on these tools reports `index` (`warm`, `cold`, `unavailable` or `disabled`) and `truncated` (`true` when more than 10,000 events matched and only the newest were returned).
+- **Wiping it:** stop the server and delete the index directory.
+
+| Variable | Default | Effect |
+|----------|---------|--------|
+| `GIT_TELEMETRY_INDEX` | `1` | Set to `0` to disable the index and always run `git`. |
+| `GIT_TELEMETRY_INDEX_DIR` | `${XDG_CACHE_HOME:-~/.cache}/git-telemetry-mcp/index` | Where index files live. If it cannot be used, the index is kept in memory. |
+| `GIT_TELEMETRY_INDEX_MAX_EVENTS` | `200000` | Events kept per repository; the oldest are dropped first. |
+| `GIT_TELEMETRY_INDEX_MAX_REPOS` | `8` | Repositories kept open at once (least recently used are released). |
+
 ---
 
 ## 2. Quick Start & Transport Endpoints
@@ -456,6 +474,9 @@ uv run pytest
 
 # Run with verbose output
 uv run pytest -v
+
+# Phase 3 warm-path latency gate (builds a 100k-entry synthetic repo)
+uv run pytest -m bench -s
 ```
 
 Automated tests exercise tool input validation, telemetry output envelopes, prompt delimiters, and secret/path redaction. CI also runs Ruff, Mypy, package build, and the pytest suite.

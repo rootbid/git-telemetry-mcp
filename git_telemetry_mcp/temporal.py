@@ -11,12 +11,13 @@ from __future__ import annotations
 import asyncio
 import re
 from datetime import UTC, datetime, timedelta
-from typing import Any
+from typing import Any, Protocol
 
 from git_telemetry_mcp.process import is_safe_git_argument, safe_create_subprocess_exec
 
 __all__ = [
     "GitTemporalProvider",
+    "TemporalProvider",
     "parse_colloquial",
     "parse_iso_range",
     "parse_ordinal_ref",
@@ -375,8 +376,30 @@ def parse_branch_lines(raw: bytes, limit: int = _MAX_EVENTS) -> list[dict[str, A
     return events
 
 
+class TemporalProvider(Protocol):
+    """What the temporal tools need from a chronology source."""
+
+    repo_path: str
+    index_state: str
+
+    async def events(self) -> list[dict[str, Any]]: ...
+
+    async def events_between(
+        self, since: datetime, until: datetime
+    ) -> tuple[list[dict[str, Any]], bool]: ...
+
+    async def ordinal(self, count: int, action: str) -> dict[str, Any] | None: ...
+
+    async def revision_timestamp(self, revision: str) -> tuple[str, str] | None: ...
+
+    async def ref_timestamp(self, ref: str) -> tuple[str, str] | None: ...
+
+
 class GitTemporalProvider:
     """Load and index repository chronology once per provider instance."""
+
+    # Why this provider answered instead of the index (``_meta.index``).
+    index_state: str = "unavailable"
 
     def __init__(self, repo_path: str = ".") -> None:
         self.repo_path = repo_path
@@ -463,6 +486,24 @@ class GitTemporalProvider:
         events.sort(key=lambda item: item["timestamp"], reverse=True)
         return events[:_MAX_EVENTS]
 
+    async def events_between(
+        self, since: datetime, until: datetime
+    ) -> tuple[list[dict[str, Any]], bool]:
+        """Events with ``since <= timestamp <= until``, newest first.
+
+        Only the newest ``_MAX_EVENTS`` events of the whole history are
+        loaded, so on this fallback path an old window can come back short;
+        ``truncated`` then reports that history was cut.
+        """
+        events = await self.events()
+        lower, upper = _comparable_datetime(since), _comparable_datetime(until)
+        selected = [
+            event
+            for event in events
+            if lower <= datetime.fromisoformat(event["timestamp"]) <= upper
+        ]
+        return selected, len(events) >= _MAX_EVENTS
+
     async def revision_timestamp(self, revision: str) -> tuple[str, str] | None:
         """Resolve ``HEAD~N``/``HEAD^N`` using Git's ancestry timestamps."""
         if not _REVISION_RE.fullmatch(revision):
@@ -485,21 +526,29 @@ class GitTemporalProvider:
         if action == "commit":
             matches = [event for event in events if event["type"] == "commit"]
         else:
+            # HEAD's reflog records every movement once; branch reflogs repeat
+            # the same commits, resets and merges, so they are not counted.
             matches = [
                 event
                 for event in events
-                if event["type"] == "reflog" and event.get("action") == action
+                if event["type"] == "reflog"
+                and event.get("action") == action
+                and str(event.get("selector", "")).startswith("HEAD@")
             ]
         return matches[count - 1] if len(matches) >= count else None
 
 
 async def _resolve_ordinal(
-    repo_path: str, count: int, action: str, provider: GitTemporalProvider | None = None
+    repo_path: str, count: int, action: str, provider: TemporalProvider | None = None
 ) -> dict[str, Any] | None:
     """Compatibility wrapper returning the selected indexed event."""
     if not 1 <= count <= _MAX_ORDINAL_COUNT:
         return None
-    return await (provider or GitTemporalProvider(repo_path)).ordinal(count, action)
+    if provider is None:
+        from git_telemetry_mcp.index.registry import provider_for
+
+        return await (await provider_for(repo_path)).ordinal(count, action)
+    return await provider.ordinal(count, action)
 
 
 _FALLBACK_WARNINGS = {
@@ -561,7 +610,7 @@ async def resolve_time_range(
     expr: str,
     repo_path: str = ".",
     now: datetime | None = None,
-    provider: GitTemporalProvider | None = None,
+    provider: TemporalProvider | None = None,
 ) -> dict[str, Any]:
     """Resolve human time or repository-relative references to ISO bounds."""
     if now is None:
@@ -582,7 +631,7 @@ async def resolve_time_range(
     if lower == "now":
         return _result(now_iso, now_iso, "absolute_now", 1.0, expr)
 
-    revision_provider = provider or GitTemporalProvider(repo_path)
+    revision_provider: TemporalProvider = provider or GitTemporalProvider(repo_path)
     revision = await revision_provider.revision_timestamp(text)
     if revision:
         timestamp, anchor = revision
@@ -591,7 +640,7 @@ async def resolve_time_range(
     ordinal = parse_ordinal_ref(lower)
     if ordinal:
         count, action = ordinal
-        event = await _resolve_ordinal(repo_path, count, action, revision_provider)
+        event = await _resolve_ordinal(repo_path, count, action, provider)
         if event:
             return _result(
                 event["timestamp"],
@@ -633,7 +682,7 @@ async def resolve_time_bounds(
     until: str | None = None,
     repo_path: str = ".",
     now: datetime | None = None,
-    provider: GitTemporalProvider | None = None,
+    provider: TemporalProvider | None = None,
 ) -> dict[str, Any]:
     """Resolve a lower/upper query bound without passing raw input to Git.
 

@@ -309,11 +309,24 @@ class IndexStore:
             ).fetchone()
         return json.loads(row[0]) if row else None
 
-    def nth_reflog(self, action: str, n: int) -> dict[str, Any] | None:
-        return self._nth("type = 'reflog' AND action = ?", (action,), n)
+    def nth_reflog(
+        self, action: str, n: int, source: str | None = None
+    ) -> dict[str, Any] | None:
+        if source is None:
+            return self._nth("type = 'reflog' AND action = ?", (action,), n)
+        return self._nth(
+            "type = 'reflog' AND action = ? AND source = ?", (action, source), n
+        )
 
     def nth_commit(self, n: int) -> dict[str, Any] | None:
         return self._nth("type = 'commit'", (), n)
+
+    def max_seq(self, type_: str) -> int:
+        with self._lock:
+            (value,) = self._conn.execute(
+                "SELECT COALESCE(MAX(seq), 0) FROM events WHERE type = ?", (type_,)
+            ).fetchone()
+        return int(value)
 
     def keys_of_type(self, type_: str) -> set[str]:
         with self._lock:

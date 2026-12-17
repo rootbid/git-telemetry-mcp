@@ -109,62 +109,92 @@ async def discover_layout(repo_path: str) -> RepoLayout | None:
 @dataclass(frozen=True)
 class _Source:
     key: str  # path relative to the common dir; stable across processes
-    path: Path
+    path: str
     ref: str  # display name before shortening ("HEAD", "refs/heads/main", ...)
+    info: os.stat_result
 
 
-def _relative(layout: RepoLayout, path: Path) -> str:
-    return path.relative_to(layout.common_dir).as_posix()
+# The warm path runs these walks on every query, so they use os.scandir with
+# plain strings and reuse the stat results scandir already fetched.
 
 
-def _walk_files(root: Path) -> list[Path]:
-    """Regular files under ``root``; symlinked files and directories skipped."""
-    found: list[Path] = []
-    if not root.is_dir() or root.is_symlink():
+def _lstat_regular(path: str) -> os.stat_result | None:
+    try:
+        info = os.lstat(path)
+    except OSError:
+        return None
+    return info if stat.S_ISREG(info.st_mode) else None
+
+
+def _scan_files(root: str, prefix: str = "") -> list[tuple[str, str, os.stat_result]]:
+    """``(path, relative name, lstat)`` of regular files under ``root``.
+
+    Symlinked files and directories are skipped: a checkout could point them
+    at arbitrary files on the machine.
+    """
+    found: list[tuple[str, str, os.stat_result]] = []
+    try:
+        entries = list(os.scandir(root))
+    except OSError:
         return found
-    for directory, dirnames, filenames in os.walk(root, followlinks=False):
-        dirnames[:] = [d for d in dirnames if not Path(directory, d).is_symlink()]
-        for name in filenames:
-            path = Path(directory, name)
-            try:
-                if stat.S_ISREG(path.lstat().st_mode):
-                    found.append(path)
-            except OSError:
+    for entry in entries:
+        name = f"{prefix}{entry.name}"
+        try:
+            if entry.is_symlink():
                 continue
+            if entry.is_dir(follow_symlinks=False):
+                found.extend(_scan_files(entry.path, f"{name}/"))
+            elif entry.is_file(follow_symlinks=False):
+                found.append((entry.path, name, entry.stat(follow_symlinks=False)))
+        except OSError:
+            continue
     return found
 
 
-def _worktree_dirs(layout: RepoLayout) -> list[Path]:
-    root = layout.common_dir / "worktrees"
-    if not root.is_dir():
+def head_source_key(layout: RepoLayout) -> str:
+    """Store key of the current worktree's HEAD reflog."""
+    return _relative(layout, os.path.join(layout.git_dir, "logs", "HEAD"))
+
+
+def _relative(layout: RepoLayout, path: str) -> str:
+    return Path(path).relative_to(layout.common_dir).as_posix()
+
+
+def _worktree_dirs(layout: RepoLayout) -> list[str]:
+    try:
+        entries = list(os.scandir(os.path.join(layout.common_dir, "worktrees")))
+    except OSError:
         return []
-    return sorted(p for p in root.iterdir() if p.is_dir() and not p.is_symlink())
+    return sorted(
+        e.path for e in entries if not e.is_symlink() and e.is_dir(follow_symlinks=False)
+    )
 
 
 def _reflog_sources(layout: RepoLayout) -> list[_Source]:
     """Every reflog ``git reflog --all`` reads, named as git names it from
     this worktree (``HEAD``, ``main-worktree/HEAD``, ``worktrees/<n>/HEAD``)."""
-    sources: list[_Source] = []
-    current = layout.git_dir.resolve()
-    linked = current != layout.common_dir.resolve()
-    main_head = layout.common_dir / "logs" / "HEAD"
-    sources.append(_Source(_relative(layout, main_head), main_head, "main-worktree/HEAD" if linked else "HEAD"))
+    common = str(layout.common_dir)
+    current = os.path.realpath(layout.git_dir)
+    linked = current != os.path.realpath(common)
+    heads = [(os.path.join(common, "logs", "HEAD"), "main-worktree/HEAD" if linked else "HEAD")]
     for wt in _worktree_dirs(layout):
-        head = wt / "logs" / "HEAD"
-        name = "HEAD" if wt.resolve() == current else f"worktrees/{wt.name}/HEAD"
-        sources.append(_Source(_relative(layout, head), head, name))
-    logs_root = layout.common_dir / "logs"
-    for path in _walk_files(logs_root / "refs"):
-        sources.append(_Source(_relative(layout, path), path, path.relative_to(logs_root).as_posix()))
-    return [s for s in sources if s.path.is_file() and not s.path.is_symlink()]
+        name = "HEAD" if os.path.realpath(wt) == current else f"worktrees/{os.path.basename(wt)}/HEAD"
+        heads.append((os.path.join(wt, "logs", "HEAD"), name))
+    sources: list[_Source] = []
+    for path, ref in heads:
+        info = _lstat_regular(path)
+        if info is not None:
+            sources.append(_Source(_relative(layout, path), path, ref, info))
+    for path, name, info in _scan_files(os.path.join(common, "logs", "refs"), "refs/"):
+        sources.append(_Source(f"logs/{name}", path, name, info))
+    return sources
 
 
 def _known_refs(layout: RepoLayout, sources: list[_Source]) -> frozenset[str]:
     known = {s.ref for s in sources if s.ref.startswith("refs/")}
-    for path in _walk_files(layout.common_dir / "refs"):
-        known.add(path.relative_to(layout.common_dir).as_posix())
+    known.update(name for _p, name, _i in _scan_files(os.path.join(layout.common_dir, "refs"), "refs/"))
     try:
-        with (layout.common_dir / "packed-refs").open("rb") as handle:
+        with open(os.path.join(layout.common_dir, "packed-refs"), "rb") as handle:
             for line in handle:
                 parts = line.split()
                 if len(parts) == 2 and not line.startswith((b"#", b"^")):
@@ -206,16 +236,13 @@ def _ingest_reflogs(store: IndexStore, layout: RepoLayout, report: SyncReport) -
     known: frozenset[str] | None = None
     for source in sources:
         prev = stored.get(source.key)
-        try:
-            info = source.path.lstat()
-        except OSError:
-            continue
+        info = source.info
         if prev is not None and (prev.inode, prev.size, prev.mtime_ns) == (
             info.st_ino, info.st_size, info.st_mtime_ns,
         ):
             continue
         try:
-            lines, state, rewritten = read_appended(source.path, prev, key=source.key)
+            lines, state, rewritten = read_appended(Path(source.path), prev, key=source.key)
         except OSError:
             continue
         if rewritten:
@@ -234,16 +261,22 @@ def _ingest_reflogs(store: IndexStore, layout: RepoLayout, report: SyncReport) -
 
 
 def _refs_fingerprint(layout: RepoLayout) -> str:
-    paths = [layout.common_dir / "packed-refs", layout.common_dir / "HEAD", layout.git_dir / "HEAD"]
-    paths += [wt / "HEAD" for wt in _worktree_dirs(layout)]
-    paths += _walk_files(layout.common_dir / "refs")
-    digest = hashlib.sha256()
-    for path in sorted(set(paths)):
+    common, git_dir = str(layout.common_dir), str(layout.git_dir)
+    entries: list[tuple[str, os.stat_result | None]] = []
+    singles = [os.path.join(common, "packed-refs"), os.path.join(common, "HEAD"), os.path.join(git_dir, "HEAD")]
+    singles += [os.path.join(wt, "HEAD") for wt in _worktree_dirs(layout)]
+    for path in dict.fromkeys(singles):
         try:
-            info = path.lstat()
-            digest.update(f"{path}\0{info.st_ino}\0{info.st_size}\0{info.st_mtime_ns}\n".encode())
+            entries.append((path, os.lstat(path)))
         except OSError:
+            entries.append((path, None))
+    entries += [(path, info) for path, _name, info in _scan_files(os.path.join(common, "refs"))]
+    digest = hashlib.sha256()
+    for path, info in sorted(entries, key=lambda item: item[0]):
+        if info is None:
             digest.update(f"{path}\0missing\n".encode())
+        else:
+            digest.update(f"{path}\0{info.st_ino}\0{info.st_size}\0{info.st_mtime_ns}\n".encode())
     return digest.hexdigest()
 
 
@@ -253,6 +286,16 @@ def _refs_fingerprint(layout: RepoLayout) -> str:
 async def _git(layout: RepoLayout, *args: str) -> bytes:
     result = await run_git(layout.worktree, list(args), max_output=_GIT_OUTPUT_BYTES)
     return result.stdout if result.returncode == 0 else b""
+
+
+def _commit_rows(events: list[dict], base: int) -> list[EventRow]:
+    """Rows whose ``seq`` keeps git's output order (newest first) on equal
+    timestamps; new commits sort above everything already indexed."""
+    count = len(events)
+    return [
+        make_event_row(event, source="commits", seq=base + count - position)
+        for position, event in enumerate(events)
+    ]
 
 
 async def _sync_commits(store: IndexStore, layout: RepoLayout, report: SyncReport) -> None:
@@ -269,10 +312,8 @@ async def _sync_commits(store: IndexStore, layout: RepoLayout, report: SyncRepor
                     f"--format={COMMIT_FORMAT}", *sorted(added), "--",
                 )
                 events = parse_commit_lines(raw, limit=MAX_INDEX_COMMITS)
-                await asyncio.to_thread(
-                    store.upsert_events,
-                    [make_event_row(e, source="commits", seq=0) for e in events],
-                )
+                base = await asyncio.to_thread(store.max_seq, "commit")
+                await asyncio.to_thread(store.upsert_events, _commit_rows(events, base))
             await asyncio.to_thread(store.delete_keys, "commit", removed)
             report.commits_added, report.commits_removed = len(added), len(removed)
             return
@@ -280,8 +321,7 @@ async def _sync_commits(store: IndexStore, layout: RepoLayout, report: SyncRepor
         layout, "log", "--all", f"--max-count={MAX_INDEX_COMMITS}", "--date=iso-strict",
         f"--format={COMMIT_FORMAT}",
     )
-    events = parse_commit_lines(raw, limit=MAX_INDEX_COMMITS)
-    rows = [make_event_row(e, source="commits", seq=0) for e in events]
+    rows = _commit_rows(parse_commit_lines(raw, limit=MAX_INDEX_COMMITS), 0)
     await asyncio.to_thread(store.replace_type, "commit", rows)
     report.commits_full_reload = True
     report.commits_added = len(rows)
@@ -298,7 +338,7 @@ async def _sync_branches(store: IndexStore, layout: RepoLayout) -> None:
 async def sync(store: IndexStore, layout: RepoLayout, *, max_events: int = 200_000) -> SyncReport:
     """Ingest whatever changed since the last sync. Callers serialize per repo."""
     report = SyncReport()
-    report.cold = not await asyncio.to_thread(store.sources)
+    report.cold = await asyncio.to_thread(store.get_meta, _REFS_META_KEY) is None
     await asyncio.to_thread(_ingest_reflogs, store, layout, report)
     fingerprint = await asyncio.to_thread(_refs_fingerprint, layout)
     if fingerprint != await asyncio.to_thread(store.get_meta, _REFS_META_KEY):
@@ -306,5 +346,8 @@ async def sync(store: IndexStore, layout: RepoLayout, *, max_events: int = 200_0
         await _sync_commits(store, layout, report)
         await _sync_branches(store, layout)
         await asyncio.to_thread(store.set_meta, _REFS_META_KEY, fingerprint)
-    await asyncio.to_thread(store.trim, max_events)
+    if report.reflog_lines or report.refs_changed:
+        # COUNT(*) over the table is the costliest part of an idle sync; only
+        # pay it when rows may have been added.
+        await asyncio.to_thread(store.trim, max_events)
     return report
