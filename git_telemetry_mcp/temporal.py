@@ -11,12 +11,13 @@ from __future__ import annotations
 import asyncio
 import re
 from datetime import UTC, datetime, timedelta
-from typing import Any
+from typing import Any, Protocol
 
 from git_telemetry_mcp.process import is_safe_git_argument, safe_create_subprocess_exec
 
 __all__ = [
     "GitTemporalProvider",
+    "TemporalProvider",
     "parse_colloquial",
     "parse_iso_range",
     "parse_ordinal_ref",
@@ -278,6 +279,24 @@ def _parse_timestamp(value: str) -> datetime | None:
     return parsed if parsed.tzinfo else parsed.replace(tzinfo=UTC)
 
 
+_SELECTOR_DATE_RE = re.compile(r"@\{([^{}]+)\}$")
+
+
+def reflog_selector_timestamp(selector: str) -> datetime | None:
+    """Return the entry time from a date-style selector such as ``HEAD@{<iso>}``.
+
+    The reflog entry time is when the ref moved (a checkout, reset or commit).
+    It differs from the target commit's own date whenever an old commit is
+    revisited, so reflog events must use it rather than ``%cI``.
+    """
+    if not isinstance(selector, str):
+        return None
+    match = _SELECTOR_DATE_RE.search(selector)
+    if match is None or match.group(1).isdigit():
+        return None
+    return _parse_timestamp(match.group(1))
+
+
 def _event(
     event_type: str,
     timestamp: datetime,
@@ -316,8 +335,71 @@ def _reflog_action(message: str) -> str:
     return first.split()[0] if first else "unknown"
 
 
+COMMIT_FORMAT = "%H%x00%ct%x00%cI%x00%an%x00%s"
+BRANCH_FORMAT = "%(refname:short)%00%(objectname)%00%(committerdate:iso-strict)"
+
+
+def parse_commit_lines(raw: bytes, limit: int = _MAX_EVENTS) -> list[dict[str, Any]]:
+    """Parse ``git log --format=COMMIT_FORMAT`` output into commit events."""
+    events: list[dict[str, Any]] = []
+    for line in raw.decode(errors="replace").splitlines()[:limit]:
+        parts = line.split("\x00", 4)
+        if len(parts) != 5:
+            continue
+        sha, _epoch, iso, author, message = parts
+        timestamp = _parse_timestamp(iso)
+        if timestamp is not None:
+            events.append(
+                _event(
+                    "commit",
+                    timestamp,
+                    anchor=sha,
+                    sha=sha[:12],
+                    message=message,
+                    author=author,
+                )
+            )
+    return events
+
+
+def parse_branch_lines(raw: bytes, limit: int = _MAX_EVENTS) -> list[dict[str, Any]]:
+    """Parse ``git for-each-ref --format=BRANCH_FORMAT`` output."""
+    events: list[dict[str, Any]] = []
+    for line in raw.decode(errors="replace").splitlines()[:limit]:
+        parts = line.split("\x00", 2)
+        if len(parts) != 3:
+            continue
+        branch, sha, iso = parts
+        timestamp = _parse_timestamp(iso)
+        if timestamp is not None:
+            events.append(_event("branch", timestamp, anchor=branch, sha=sha[:12], branch=branch))
+    return events
+
+
+class TemporalProvider(Protocol):
+    """What the temporal tools need from a chronology source."""
+
+    repo_path: str
+    index_state: str
+
+    async def events(self) -> list[dict[str, Any]]: ...
+
+    async def events_between(
+        self, since: datetime, until: datetime
+    ) -> tuple[list[dict[str, Any]], bool]: ...
+
+    async def ordinal(self, count: int, action: str) -> dict[str, Any] | None: ...
+
+    async def revision_timestamp(self, revision: str) -> tuple[str, str] | None: ...
+
+    async def ref_timestamp(self, ref: str) -> tuple[str, str] | None: ...
+
+
 class GitTemporalProvider:
     """Load and index repository chronology once per provider instance."""
+
+    # Why this provider answered instead of the index (``_meta.index``).
+    index_state: str = "unavailable"
 
     def __init__(self, repo_path: str = ".") -> None:
         self.repo_path = repo_path
@@ -348,7 +430,7 @@ class GitTemporalProvider:
                 "--all",
                 f"--max-count={_MAX_EVENTS}",
                 "--date=iso-strict",
-                "--format=%H%x00%ct%x00%cI%x00%an%x00%s",
+                f"--format={COMMIT_FORMAT}",
             ),
             _run_git(
                 self.repo_path,
@@ -356,14 +438,14 @@ class GitTemporalProvider:
                 "list",
                 f"--max-count={_MAX_EVENTS}",
                 "--date=iso-strict",
-                "--format=%H%x00%ct%x00%cI%x00%gs",
+                "--format=%H%x00%gd%x00%cI%x00%gs",
             ),
             _run_git(
                 self.repo_path,
                 "for-each-ref",
                 f"--count={_MAX_EVENTS}",
                 "refs/heads",
-                "--format=%(refname:short)%00%(objectname)%00%(committerdate:iso-strict)",
+                f"--format={BRANCH_FORMAT}",
             ),
         )
         events: list[dict[str, Any]] = []
@@ -373,7 +455,7 @@ class GitTemporalProvider:
             if len(parts) != 4:
                 continue
             sha, selector, message, iso = parts
-            timestamp = _parse_timestamp(iso)
+            timestamp = reflog_selector_timestamp(selector) or _parse_timestamp(iso)
             if timestamp is None:
                 continue
             events.append(
@@ -388,44 +470,39 @@ class GitTemporalProvider:
                 )
             )
 
-        for line in commits_raw.decode(errors="replace").splitlines()[:_MAX_EVENTS]:
-            parts = line.split("\x00", 4)
-            if len(parts) != 5:
-                continue
-            sha, _epoch, iso, author, message = parts
-            timestamp = _parse_timestamp(iso)
-            if timestamp is not None:
-                events.append(
-                    _event(
-                        "commit",
-                        timestamp,
-                        anchor=sha,
-                        sha=sha[:12],
-                        message=message,
-                        author=author,
-                    )
-                )
+        events.extend(parse_commit_lines(commits_raw))
 
         for line in stashes_raw.decode(errors="replace").splitlines()[:_MAX_EVENTS]:
             parts = line.split("\x00", 3)
             if len(parts) != 4:
                 continue
-            sha, _epoch, iso, message = parts
-            timestamp = _parse_timestamp(iso)
+            sha, selector, iso, message = parts
+            timestamp = reflog_selector_timestamp(selector) or _parse_timestamp(iso)
             if timestamp is not None:
                 events.append(_event("stash", timestamp, anchor=sha, sha=sha[:12], message=message))
 
-        for line in branches_raw.decode(errors="replace").splitlines()[:_MAX_EVENTS]:
-            parts = line.split("\x00", 2)
-            if len(parts) != 3:
-                continue
-            branch, sha, iso = parts
-            timestamp = _parse_timestamp(iso)
-            if timestamp is not None:
-                events.append(_event("branch", timestamp, anchor=branch, sha=sha[:12], branch=branch))
+        events.extend(parse_branch_lines(branches_raw))
 
         events.sort(key=lambda item: item["timestamp"], reverse=True)
         return events[:_MAX_EVENTS]
+
+    async def events_between(
+        self, since: datetime, until: datetime
+    ) -> tuple[list[dict[str, Any]], bool]:
+        """Events with ``since <= timestamp <= until``, newest first.
+
+        Only the newest ``_MAX_EVENTS`` events of the whole history are
+        loaded, so on this fallback path an old window can come back short;
+        ``truncated`` then reports that history was cut.
+        """
+        events = await self.events()
+        lower, upper = _comparable_datetime(since), _comparable_datetime(until)
+        selected = [
+            event
+            for event in events
+            if lower <= datetime.fromisoformat(event["timestamp"]) <= upper
+        ]
+        return selected, len(events) >= _MAX_EVENTS
 
     async def revision_timestamp(self, revision: str) -> tuple[str, str] | None:
         """Resolve ``HEAD~N``/``HEAD^N`` using Git's ancestry timestamps."""
@@ -449,21 +526,29 @@ class GitTemporalProvider:
         if action == "commit":
             matches = [event for event in events if event["type"] == "commit"]
         else:
+            # HEAD's reflog records every movement once; branch reflogs repeat
+            # the same commits, resets and merges, so they are not counted.
             matches = [
                 event
                 for event in events
-                if event["type"] == "reflog" and event.get("action") == action
+                if event["type"] == "reflog"
+                and event.get("action") == action
+                and str(event.get("selector", "")).startswith("HEAD@")
             ]
         return matches[count - 1] if len(matches) >= count else None
 
 
 async def _resolve_ordinal(
-    repo_path: str, count: int, action: str, provider: GitTemporalProvider | None = None
+    repo_path: str, count: int, action: str, provider: TemporalProvider | None = None
 ) -> dict[str, Any] | None:
     """Compatibility wrapper returning the selected indexed event."""
     if not 1 <= count <= _MAX_ORDINAL_COUNT:
         return None
-    return await (provider or GitTemporalProvider(repo_path)).ordinal(count, action)
+    if provider is None:
+        from git_telemetry_mcp.index.registry import provider_for
+
+        return await (await provider_for(repo_path)).ordinal(count, action)
+    return await provider.ordinal(count, action)
 
 
 _FALLBACK_WARNINGS = {
@@ -525,7 +610,7 @@ async def resolve_time_range(
     expr: str,
     repo_path: str = ".",
     now: datetime | None = None,
-    provider: GitTemporalProvider | None = None,
+    provider: TemporalProvider | None = None,
 ) -> dict[str, Any]:
     """Resolve human time or repository-relative references to ISO bounds."""
     if now is None:
@@ -546,7 +631,7 @@ async def resolve_time_range(
     if lower == "now":
         return _result(now_iso, now_iso, "absolute_now", 1.0, expr)
 
-    revision_provider = provider or GitTemporalProvider(repo_path)
+    revision_provider: TemporalProvider = provider or GitTemporalProvider(repo_path)
     revision = await revision_provider.revision_timestamp(text)
     if revision:
         timestamp, anchor = revision
@@ -555,7 +640,7 @@ async def resolve_time_range(
     ordinal = parse_ordinal_ref(lower)
     if ordinal:
         count, action = ordinal
-        event = await _resolve_ordinal(repo_path, count, action, revision_provider)
+        event = await _resolve_ordinal(repo_path, count, action, provider)
         if event:
             return _result(
                 event["timestamp"],
@@ -597,7 +682,7 @@ async def resolve_time_bounds(
     until: str | None = None,
     repo_path: str = ".",
     now: datetime | None = None,
-    provider: GitTemporalProvider | None = None,
+    provider: TemporalProvider | None = None,
 ) -> dict[str, Any]:
     """Resolve a lower/upper query bound without passing raw input to Git.
 

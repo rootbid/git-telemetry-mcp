@@ -133,3 +133,35 @@ def test_optional_scrubbing_flags_apply_recursively():
     scrubbed = scrub_data(data, include_pii=True, include_paths=True)
     assert "alice@example.com" not in scrubbed["message"]
     assert "/home/alice/project" not in scrubbed["path"]
+
+
+def test_scrub_value_memoized_for_short_strings():
+    from git_telemetry_mcp import privacy
+
+    privacy._scrub_value.cache_clear()
+    data = [{"message": "checkout: moving from a to b"}] * 1000
+    scrub_data(data)
+    assert privacy._scrub_value.cache_info().hits >= 999
+
+
+def test_long_strings_bypass_memo():
+    from git_telemetry_mcp import privacy
+
+    privacy._scrub_value.cache_clear()
+    scrub_data(["x" * 513])
+    assert privacy._scrub_value.cache_info().currsize == 0
+
+
+def test_memo_keys_on_pattern_set():
+    # Regression guard: a result memoized under one pattern set must not be
+    # reused under another.
+    assert scrub_data(["tok=abc123"]) == ["tok=abc123"]
+    assert scrub_text("tok=abc123", extra_patterns=[r"abc123"]) != "tok=abc123"
+    assert scrub_data(["tok=abc123"], extra_patterns=[r"abc123"]) != ["tok=abc123"]
+
+
+def test_memoized_value_still_redacts_secrets():
+    token = "ghp_" + "a" * 36
+    first = scrub_data([f"push {token}"])
+    second = scrub_data([f"push {token}"])
+    assert token not in first[0] and first == second

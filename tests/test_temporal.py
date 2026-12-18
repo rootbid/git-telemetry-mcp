@@ -176,3 +176,47 @@ async def test_resolve_ordinal_unresolved(temp_git_repo):
     )
     assert res["resolved_from"] == "reflog_ordinal_unresolved"
     assert res["confidence"] == 0.4
+
+
+def _git_at(repo, date: str, *args: str) -> None:
+    import os
+    import subprocess
+
+    env = {**os.environ, "GIT_COMMITTER_DATE": date}
+    subprocess.run(["git", *args], cwd=repo, env=env, check=True, capture_output=True)
+
+
+async def test_reflog_event_uses_reflog_time_not_commit_time(temp_git_repo):
+    _git_at(temp_git_repo, "2020-01-01T00:00:00Z", "commit", "--allow-empty", "-m", "old")
+    _git_at(temp_git_repo, "2024-06-01T12:00:00Z", "checkout", "-b", "later")
+    events = await GitTemporalProvider(str(temp_git_repo)).events()
+    checkout = next(
+        e for e in events if e["type"] == "reflog" and e.get("action") == "checkout"
+    )
+    assert checkout["timestamp"].startswith("2024-06-01T12:00:00")
+
+
+def test_reflog_selector_timestamp():
+    from git_telemetry_mcp.temporal import reflog_selector_timestamp
+
+    parsed = reflog_selector_timestamp("HEAD@{2024-06-01T12:00:00+02:00}")
+    assert parsed is not None
+    assert parsed.isoformat() == "2024-06-01T12:00:00+02:00"
+    assert reflog_selector_timestamp("HEAD@{3}") is None
+    assert reflog_selector_timestamp("garbage") is None
+
+
+async def test_reflog_ordinal_counts_each_head_movement_once(temp_git_repo):
+    # A reset on a branch is logged in both HEAD's and the branch's reflog.
+    # "2 resets ago" must be the earlier reset, not the branch-log copy of
+    # the latest one.
+    _git_at(temp_git_repo, "2024-01-01T00:00:00Z", "commit", "--allow-empty", "-m", "a")
+    _git_at(temp_git_repo, "2024-01-02T00:00:00Z", "reset", "-q", "HEAD~1")
+    _git_at(temp_git_repo, "2024-01-03T00:00:00Z", "commit", "--allow-empty", "-m", "b")
+    _git_at(temp_git_repo, "2024-01-04T00:00:00Z", "reset", "-q", "HEAD~1")
+    provider = GitTemporalProvider(str(temp_git_repo))
+    latest = await provider.ordinal(1, "reset")
+    earlier = await provider.ordinal(2, "reset")
+    assert latest["selector"].startswith("HEAD@{2024-01-04")
+    assert earlier["selector"].startswith("HEAD@{2024-01-02")
+    assert await provider.ordinal(3, "reset") is None

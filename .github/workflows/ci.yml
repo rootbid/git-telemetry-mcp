@@ -39,3 +39,28 @@ jobs:
 
       - name: Run Pytest
         run: uv run pytest
+
+  bench:
+    name: Warm-path benchmark (non-blocking)
+    runs-on: ubuntu-latest
+    continue-on-error: true
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Install dependencies
+        run: uv sync --all-groups
+
+      - name: Run benchmark gate
+        run: uv run pytest -m bench -s

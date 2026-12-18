@@ -10,15 +10,17 @@ import os
 from datetime import UTC, datetime
 from typing import Any
 
+from git_telemetry_mcp.index.registry import provider_for
 from git_telemetry_mcp.schema import serialize_telemetry_payload
 from git_telemetry_mcp.sessions import segment_sessions, select_session
 from git_telemetry_mcp.temporal import (
-    GitTemporalProvider,
     range_warning,
     resolve_time_bounds,
 )
 
 _MAX_TIMELINE_EVENTS = 1000
+_FAR_PAST = datetime(1970, 1, 1, tzinfo=UTC)
+_FAR_FUTURE = datetime(9999, 1, 1, tzinfo=UTC)
 
 
 def _parse_event_datetime(value: str) -> datetime | None:
@@ -61,16 +63,18 @@ async def get_session_timeline(arguments: dict) -> str:
     until_input = arguments.get("until")
     repo_path = arguments.get("repo_path", ".")
     requested_session = arguments.get("session")
-    provider = GitTemporalProvider(repo_path)
+    provider = await provider_for(repo_path)
     resolved = await resolve_time_bounds(
         since_input, until_input, repo_path=repo_path, provider=provider
     )
     since = resolved["since"]
     until = resolved["until"]
-    indexed_events = await provider.events()
     events: list[dict[str, Any]] = []
     # Parse the window once rather than once per event.
     lower, upper = _window_bound(since), _window_bound(until)
+    indexed_events, truncated = await provider.events_between(
+        lower or _FAR_PAST, upper or _FAR_FUTURE
+    )
     for source_event in indexed_events:
         if not _in_parsed_window(source_event["timestamp"], lower, upper):
             continue
@@ -152,6 +156,10 @@ async def get_session_timeline(arguments: dict) -> str:
             f"{sum(1 for e in events if e['type'] == 'stash')} stashes) "
             f"across {len(sessions)} session(s)"
         ),
+        "_meta": {
+            "index": provider.index_state,
+            "truncated": truncated or len(events) >= _MAX_TIMELINE_EVENTS,
+        },
     }
 
     confidence = float(resolved["confidence"])

@@ -1,5 +1,6 @@
 """Privacy scrubber for redacting secrets, keys, tokens, and optional PII."""
 
+import hashlib
 import os
 import re
 from functools import lru_cache
@@ -189,6 +190,17 @@ def _normalise_patterns_cached(
     return tuple(raw_patterns)
 
 
+def scrub_fingerprint() -> str:
+    """Identify the at-rest scrub configuration (secret patterns + paths).
+
+    Persisted indexes store text scrubbed under this configuration; when it
+    changes (for example a new ``GIT_TELEMETRY_EXCLUDE_PATTERNS`` entry), the
+    index must be rebuilt so newly secret text is not kept on disk.
+    """
+    material = "\0".join(_normalise_patterns(None)) + "\0include_paths=1"
+    return hashlib.sha256(material.encode("utf-8")).hexdigest()
+
+
 def get_compiled_patterns(
     extra_patterns: list[str] | None = None,
 ) -> list[re.Pattern[str]]:
@@ -282,6 +294,23 @@ def _scrub_key(
     return _scrub_resolved(key, secret_patterns, include_pii, include_paths)
 
 
+# Telemetry payloads repeat the same short strings heavily (reflog messages,
+# branch names, action labels), both within one payload and across calls.
+# Memoizing them keeps the serializer gate in place while removing most of
+# its cost. Long strings (diffs, file bodies) are rarely repeated and would
+# make the cache's memory unbounded in practice, so they skip it.
+_MEMO_MAX_LENGTH = 512
+_MEMO_SIZE = 32768
+
+
+@lru_cache(maxsize=_MEMO_SIZE)
+def _scrub_value(
+    text: str, secret_patterns: tuple[str, ...], include_pii: bool, include_paths: bool
+) -> str:
+    """Memoized scrub for short string values."""
+    return _scrub_resolved(text, secret_patterns, include_pii, include_paths)
+
+
 _SENSITIVE_FIELD_NAMES = frozenset(
     {
         "token",
@@ -361,6 +390,8 @@ def _scrub_data_resolved(
     data: Any, secret_patterns: tuple[str, ...], include_pii: bool, include_paths: bool
 ) -> Any:
     if isinstance(data, str):
+        if len(data) <= _MEMO_MAX_LENGTH:
+            return _scrub_value(data, secret_patterns, include_pii, include_paths)
         return _scrub_resolved(data, secret_patterns, include_pii, include_paths)
     if isinstance(data, dict):
         scrubbed_data = {}

@@ -1,6 +1,7 @@
 """MCP Server — Stateless HTTP JSON-RPC + SSE transport."""
 
 import asyncio
+import contextlib
 import functools
 import hmac
 import json
@@ -9,6 +10,7 @@ import os
 import re
 import uuid
 import weakref
+from collections.abc import AsyncIterator
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
@@ -20,6 +22,7 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 
+from git_telemetry_mcp.index import registry as index_registry
 from git_telemetry_mcp.privacy import scrub_data, scrub_text
 from git_telemetry_mcp.process import (
     RepoPathError,
@@ -981,10 +984,23 @@ async def health(request: Request) -> JSONResponse | Response:
     boundary_error = _request_boundary(request)
     if boundary_error:
         return boundary_error
-    return JSONResponse({"status": "ok", "server": SERVER_INFO})
+    return JSONResponse(
+        {"status": "ok", "server": SERVER_INFO, "index": index_registry.health()}
+    )
 
 
 # --- App ---
+
+@contextlib.asynccontextmanager
+async def lifespan(_app: Starlette) -> AsyncIterator[None]:
+    """Run index file watchers for the life of the server only."""
+    index_registry.enable_watchers(True)
+    try:
+        yield
+    finally:
+        index_registry.enable_watchers(False)
+        await index_registry.close_all()
+
 
 app = Starlette(
     routes=[
@@ -992,6 +1008,7 @@ app = Starlette(
         Route("/sse", mcp_sse, methods=["GET"]),
         Route("/health", health, methods=["GET"]),
     ],
+    lifespan=lifespan,
 )
 
 

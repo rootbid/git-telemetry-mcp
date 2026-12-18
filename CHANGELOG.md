@@ -5,8 +5,93 @@ identifier so the history remains auditable against Git.
 
 ## [Unreleased]
 
+### Features
+
+- Persistent temporal index (Phase 3). `git_timeline`, `get_session_timeline`
+  and ordinal expressions read scrubbed events from a per-repository SQLite
+  file in the user cache directory. Reflog appends are read straight from
+  `.git/logs/`, and commits are re-read only when refs change. On a
+  100k-entry repository, warm p95 latency dropped from 190 ms to 6 ms
+  (`git_timeline`), 223 ms to 9 ms (`get_session_timeline`) and 217 ms to
+  1.4 ms (ordinal resolution). The index is never authoritative: any failure
+  falls back to `git`. New settings: `GIT_TELEMETRY_INDEX`,
+  `GIT_TELEMETRY_INDEX_DIR`, `GIT_TELEMETRY_INDEX_MAX_EVENTS`,
+  `GIT_TELEMETRY_INDEX_MAX_REPOS`.
+- Several server processes can share one index: each reflog file is
+  ingested with an atomic compare-and-set on its stored offset, and commits
+  are unique by object id. Deleting the index while the server runs makes
+  the next call rebuild it instead of writing to the unlinked file.
+- `dev_activity` keeps parsed shell history in an incremental in-memory
+  index: appended commands are parsed once, and a warm lookup over a 1 MiB
+  history takes about 0.2 ms instead of about 13.5 ms. Shell history is never
+  written to the on-disk index.
+- While the server runs, `watchfiles` watches each open repository's refs
+  and reflogs. A change starts a background sync, and idle queries skip the
+  stat check. Set `GIT_TELEMETRY_WATCH=0` to disable. `/health` reports index
+  and watcher counts. `watchfiles` is now a direct dependency (it was
+  already installed with `uvicorn[standard]`).
+- `git_timeline` and `get_session_timeline` report `data._meta.index` and
+  `data._meta.truncated`.
+
+### Performance
+
+- The serializer gate memoizes scrubbing of short strings (up to 512
+  characters, 32k entries per pattern set). Reflog messages and branch names
+  repeat heavily, so a 100k-entry repo's `git_timeline` dropped from about
+  990 ms to about 110 ms, and a `get_temporal_snapshot` cache hit from about
+  900 ms to about 70 ms. Every payload still passes the scrubber.
+
 ### Fixes
 
+- The index no longer serves wrong data after a git failure: a timeout or
+  error during sync used to read as "no commits", deleting every indexed
+  commit and branch and reporting `warm`. Sync now fails, the request falls
+  back to git, and the index is left as it was.
+- A repository whose `.git/logs`, `logs/refs` or `worktrees` is a symlink is
+  no longer followed. The index read reflogs from the link target, which
+  could be another repository outside `GIT_TELEMETRY_ALLOWED_ROOTS`.
+- Hostile repository files can no longer exhaust memory or hang a request:
+  `packed-refs` is read only as a plain, bounded file (a symlink to
+  `/dev/zero` grew memory without limit, a FIFO blocked forever), reflogs are
+  read at most `GIT_TELEMETRY_INDEX_MAX_READ_BYTES` (16 MiB) at a time keeping
+  the newest lines, and a repository with more than 10,000 reflog files falls
+  back to git.
+- Shell-history appends larger than `GIT_TELEMETRY_MAX_HISTORY_BYTES` are
+  read from the tail instead of in full.
+- The index file stores no raw ref names or absolute paths: reflog sources
+  are keyed by a digest and the git directory is stored as a hash. A branch
+  named after a token was previously written to the file unredacted.
+- A damaged index file (a corrupt page, not just a garbage file) is deleted
+  and rebuilt, and a read that hits one is answered from git. It used to
+  raise `DatabaseError` from the tool or keep the broken file forever.
+- Parallel first requests for one repository start one watcher and open one
+  store. They used to leak the extras.
+- In-place rewrites of a reflog that regrow past the old offset are detected
+  by hashing the last 4 KiB of the ingested bytes as well as the first.
+- Trimming at `GIT_TELEMETRY_INDEX_MAX_EVENTS` only drops reflog and stash
+  rows. It used to drop commits too, which made every later ref change
+  reload all commits and left old windows empty. A window that reaches into
+  trimmed history now reports `_meta.truncated: true`.
+- The watcher restarts its recursive watch when `logs/`, `refs/` or
+  `worktrees/` appears, so changes in a worktree added after the server
+  started are seen. It also checks a few sentinel files, so a query made a
+  moment after a commit, before the watch event is delivered, is fresh. It
+  does not watch a ref tree with more than
+  `GIT_TELEMETRY_WATCH_MAX_DIRS` (2,000) directories, to leave inotify
+  watches for the user's other tools.
+- `dev_activity` reads the newest end of a shell history larger than
+  `GIT_TELEMETRY_MAX_HISTORY_BYTES`. It read the first bytes, the oldest
+  commands, so once a history grew past 1 MiB recent windows came back empty.
+- Time windows older than the newest 10,000 events are served in full. The
+  provider loaded only the newest 10,000 events of the whole history, so on
+  a busy repository "last month" silently lost older entries.
+- Ordinal expressions such as "2 resets ago" count each HEAD movement once.
+  A reset, merge or commit on a branch is logged in both HEAD's and the
+  branch's reflog, and both copies were counted.
+- Reflog and stash events are timestamped with the time the ref moved, not
+  the target commit's date. Checking out an old branch was reported at that
+  branch's last commit date, so `git_timeline` and session windows placed
+  checkouts and resets in the wrong time range.
 - `stash_and_isolate` rewrote the working tree without the
   `GIT_TELEMETRY_ENABLE_DESTRUCTIVE` opt-in that `safe_git_reset` and
   `safe_git_checkout` require, although it is annotated `destructiveHint`.
