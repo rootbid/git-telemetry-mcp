@@ -10,6 +10,7 @@ never holds text the serializer gate would have redacted.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import sqlite3
@@ -24,7 +25,7 @@ from git_telemetry_mcp.privacy import scrub_data
 
 __all__ = ["SCHEMA_VERSION", "EventRow", "IndexStore", "SourceState", "make_event_row"]
 
-SCHEMA_VERSION = "2"
+SCHEMA_VERSION = "3"
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -34,7 +35,8 @@ CREATE TABLE IF NOT EXISTS sources (
     size INTEGER NOT NULL,
     mtime_ns INTEGER NOT NULL,
     offset INTEGER NOT NULL,
-    head_hash TEXT NOT NULL
+    head_hash TEXT NOT NULL,
+    tail_hash TEXT NOT NULL DEFAULT ''
 );
 CREATE TABLE IF NOT EXISTS events (
     id INTEGER PRIMARY KEY,
@@ -72,8 +74,9 @@ class EventRow:
 class SourceState:
     """How far an append-only file has been ingested.
 
-    ``head_hash`` fingerprints the file's first bytes so an in-place rewrite
-    that happens to grow past ``offset`` is still detected.
+    ``head_hash`` and ``tail_hash`` fingerprint the first and the last bytes
+    (up to 4 KiB each) of what was ingested, so an in-place rewrite that
+    happens to grow past ``offset`` is still detected.
     """
 
     path: str
@@ -82,6 +85,7 @@ class SourceState:
     mtime_ns: int
     offset: int
     head_hash: str
+    tail_hash: str = ""
 
 
 def make_event_row(event: dict[str, Any], *, source: str, seq: int) -> EventRow:
@@ -145,6 +149,13 @@ class IndexStore:
         self._conn = conn
         self._lock = threading.Lock()
         self.path = path
+        self.trimmed_before = 0.0
+        row = conn.execute("SELECT value FROM meta WHERE key = 'trimmed_before'").fetchone()
+        if row:
+            try:
+                self.trimmed_before = float(row[0])
+            except ValueError:
+                self.trimmed_before = 0.0
 
     @property
     def persistent(self) -> bool:
@@ -158,7 +169,8 @@ class IndexStore:
     ) -> IndexStore:
         expected = {
             "schema_version": SCHEMA_VERSION,
-            "git_dir": git_dir,
+            # Hashed: an absolute path can contain names that are secrets.
+            "git_dir": hashlib.sha256(git_dir.encode("utf-8")).hexdigest(),
             "scrub_fingerprint": scrub_fingerprint,
         }
         if path is None:
@@ -259,8 +271,8 @@ class IndexStore:
                 self._conn.execute("DELETE FROM events WHERE source = ?", (state.path,))
             self._insert(rows)
             self._conn.execute(
-                "INSERT OR REPLACE INTO sources VALUES (?, ?, ?, ?, ?, ?)",
-                (state.path, state.inode, state.size, state.mtime_ns, state.offset, state.head_hash),
+                "INSERT OR REPLACE INTO sources VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (state.path, state.inode, state.size, state.mtime_ns, state.offset, state.head_hash, state.tail_hash),
             )
             return True
 
@@ -289,22 +301,43 @@ class IndexStore:
     def put_source(self, state: SourceState) -> None:
         with self._lock, self._conn:
             self._conn.execute(
-                "INSERT OR REPLACE INTO sources VALUES (?, ?, ?, ?, ?, ?)",
-                (state.path, state.inode, state.size, state.mtime_ns, state.offset, state.head_hash),
+                "INSERT OR REPLACE INTO sources VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (state.path, state.inode, state.size, state.mtime_ns, state.offset, state.head_hash, state.tail_hash),
             )
 
-    def trim(self, max_events: int) -> int:
+    def trim(
+        self, max_events: int, types: tuple[str, ...] = ("reflog", "stash")
+    ) -> int:
+        """Drop the oldest rows of ``types`` beyond ``max_events``.
+
+        Only high-volume, unbounded types are trimmed (commits and branches
+        are bounded at ingest, and trimming them would make every ref change
+        look like new commits). The newest timestamp ever dropped is kept as
+        a watermark so ``window`` can report that an old window is
+        incomplete instead of returning it empty.
+        """
+        marks = ",".join("?" * len(types))
         with self._lock, self._conn:
             self._conn.execute("BEGIN IMMEDIATE")
-            (count,) = self._conn.execute("SELECT COUNT(*) FROM events").fetchone()
+            (count,) = self._conn.execute(
+                f"SELECT COUNT(*) FROM events WHERE type IN ({marks})", types
+            ).fetchone()
             excess = count - max(0, max_events)
             if excess <= 0:
                 return 0
-            self._conn.execute(
-                "DELETE FROM events WHERE id IN"
-                " (SELECT id FROM events ORDER BY ts ASC, seq ASC, id ASC LIMIT ?)",
-                (excess,),
-            )
+            doomed = self._conn.execute(
+                f"SELECT id, ts FROM events WHERE type IN ({marks})"
+                " ORDER BY ts ASC, seq ASC, id ASC LIMIT ?",
+                (*types, excess),
+            ).fetchall()
+            self._conn.executemany("DELETE FROM events WHERE id = ?", [(r[0],) for r in doomed])
+            newest = max(r[1] for r in doomed)
+            if newest > self.trimmed_before:
+                self.trimmed_before = newest
+                self._conn.execute(
+                    "INSERT OR REPLACE INTO meta (key, value) VALUES ('trimmed_before', ?)",
+                    (repr(newest),),
+                )
             return excess
 
     def set_meta(self, key: str, value: str) -> None:
@@ -331,7 +364,8 @@ class IndexStore:
                 f"SELECT payload FROM events WHERE ts >= ? AND ts <= ? {_ORDER} LIMIT ?",
                 (_epoch(since), _epoch(until), max(0, limit) + 1),
             ).fetchall()
-        truncated = len(rows) > limit
+        # A window reaching back into trimmed history is incomplete.
+        truncated = len(rows) > limit or _epoch(since) <= self.trimmed_before
         return [json.loads(row[0]) for row in rows[:limit]], truncated
 
     def count_between(self, since: datetime, until: datetime) -> int:

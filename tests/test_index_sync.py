@@ -197,8 +197,9 @@ async def test_sync_drops_deleted_ref_log(repo_with_history):
     store, layout = await _store_for(repo_with_history)
     await sync(store, layout)
     git(repo_with_history, "branch", "-D", "feature/test")
+    before = len(store.sources())
     await sync(store, layout)
-    assert "logs/refs/heads/feature/test" not in store.sources()
+    assert len(store.sources()) == before - 1
     await assert_parity(repo_with_history, store)
 
 

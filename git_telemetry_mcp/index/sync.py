@@ -25,6 +25,7 @@ from datetime import datetime
 from pathlib import Path
 
 from git_telemetry_mcp.index.reflog_files import (
+    DEFAULT_MAX_READ_BYTES,
     parse_reflog_line,
     read_appended,
     shorten_ref,
@@ -40,7 +41,16 @@ from git_telemetry_mcp.temporal import (
     parse_commit_lines,
 )
 
-__all__ = ["MAX_INDEX_COMMITS", "RepoLayout", "SyncReport", "discover_layout", "sync"]
+__all__ = [
+    "MAX_INDEX_COMMITS",
+    "RepoLayout",
+    "SyncError",
+    "SyncReport",
+    "discover_layout",
+    "head_source_key",
+    "source_key",
+    "sync",
+]
 
 MAX_INDEX_COMMITS = 50_000
 # Above this many new commits one ``log --all`` beats passing ids as arguments.
@@ -107,17 +117,58 @@ async def discover_layout(repo_path: str) -> RepoLayout | None:
 
 @dataclass(frozen=True)
 class _Source:
-    key: str  # path relative to the common dir; stable across processes
+    key: str  # opaque id of the path relative to the common dir
     path: str
     ref: str  # display name before shortening ("HEAD", "refs/heads/main", ...)
     info: os.stat_result
+
+
+MAX_SOURCES = 10_000
+
+
+def source_key(relative_path: str) -> str:
+    """Opaque, stable id for a reflog file.
+
+    Ref and worktree names are user data and can contain secrets; the index
+    file must never hold them unredacted, so it stores only this digest.
+    """
+    return "src:" + hashlib.sha256(relative_path.encode("utf-8", "replace")).hexdigest()[:32]
 
 
 # The warm path runs these walks on every query, so they use os.scandir with
 # plain strings and reuse the stat results scandir already fetched.
 
 
-def _lstat_regular(path: str) -> os.stat_result | None:
+def _plain_path(layout: RepoLayout, path: str) -> bool:
+    """True when no component of ``path`` below the common dir is a symlink.
+
+    ``O_NOFOLLOW`` only protects the last component. A checkout can symlink
+    ``.git/logs`` (or ``worktrees``) at another repository, and following it
+    would index and serve reflogs from outside the allowed roots.
+    """
+    common = str(layout.common_dir)
+    try:
+        relative = os.path.relpath(path, common)
+    except ValueError:
+        return False
+    if relative.startswith(".."):
+        return False
+    current = common
+    for part in relative.split(os.sep):
+        if part in ("", "."):
+            continue
+        current = os.path.join(current, part)
+        try:
+            if stat.S_ISLNK(os.lstat(current).st_mode):
+                return False
+        except OSError:
+            return False
+    return True
+
+
+def _lstat_regular(layout: RepoLayout, path: str) -> os.stat_result | None:
+    if not _plain_path(layout, path):
+        return None
     try:
         info = os.lstat(path)
     except OSError:
@@ -125,13 +176,17 @@ def _lstat_regular(path: str) -> os.stat_result | None:
     return info if stat.S_ISREG(info.st_mode) else None
 
 
-def _scan_files(root: str, prefix: str = "") -> list[tuple[str, str, os.stat_result]]:
+def _scan_files(
+    layout: RepoLayout, root: str, prefix: str = "", _top: bool = True
+) -> list[tuple[str, str, os.stat_result]]:
     """``(path, relative name, lstat)`` of regular files under ``root``.
 
-    Symlinked files and directories are skipped: a checkout could point them
-    at arbitrary files on the machine.
+    Symlinked files and directories, including ``root`` itself and every
+    parent up to the common dir, are skipped.
     """
     found: list[tuple[str, str, os.stat_result]] = []
+    if _top and not _plain_path(layout, root):
+        return found
     try:
         entries = list(os.scandir(root))
     except OSError:
@@ -142,17 +197,19 @@ def _scan_files(root: str, prefix: str = "") -> list[tuple[str, str, os.stat_res
             if entry.is_symlink():
                 continue
             if entry.is_dir(follow_symlinks=False):
-                found.extend(_scan_files(entry.path, f"{name}/"))
+                found.extend(_scan_files(layout, entry.path, f"{name}/", False))
             elif entry.is_file(follow_symlinks=False):
                 found.append((entry.path, name, entry.stat(follow_symlinks=False)))
         except OSError:
             continue
+        if len(found) > MAX_SOURCES:
+            raise SyncError("too many files under refs or logs")
     return found
 
 
 def head_source_key(layout: RepoLayout) -> str:
     """Store key of the current worktree's HEAD reflog."""
-    return _relative(layout, os.path.join(layout.git_dir, "logs", "HEAD"))
+    return source_key(_relative(layout, os.path.join(layout.git_dir, "logs", "HEAD")))
 
 
 def _relative(layout: RepoLayout, path: str) -> str:
@@ -160,8 +217,11 @@ def _relative(layout: RepoLayout, path: str) -> str:
 
 
 def _worktree_dirs(layout: RepoLayout) -> list[str]:
+    root = os.path.join(layout.common_dir, "worktrees")
+    if not _plain_path(layout, root):
+        return []
     try:
-        entries = list(os.scandir(os.path.join(layout.common_dir, "worktrees")))
+        entries = list(os.scandir(root))
     except OSError:
         return []
     return sorted(
@@ -181,25 +241,51 @@ def _reflog_sources(layout: RepoLayout) -> list[_Source]:
         heads.append((os.path.join(wt, "logs", "HEAD"), name))
     sources: list[_Source] = []
     for path, ref in heads:
-        info = _lstat_regular(path)
+        info = _lstat_regular(layout, path)
         if info is not None:
-            sources.append(_Source(_relative(layout, path), path, ref, info))
-    for path, name, info in _scan_files(os.path.join(common, "logs", "refs"), "refs/"):
-        sources.append(_Source(f"logs/{name}", path, name, info))
+            sources.append(_Source(source_key(_relative(layout, path)), path, ref, info))
+    for path, name, info in _scan_files(layout, os.path.join(common, "logs", "refs"), "refs/"):
+        sources.append(_Source(source_key(f"logs/{name}"), path, name, info))
     return sources
+
+
+_PACKED_REFS_MAX_BYTES = 16 * 1024 * 1024
+
+
+def _read_packed_refs(layout: RepoLayout) -> bytes:
+    """Bounded read of ``packed-refs``; empty unless it is a plain regular file.
+
+    A hostile checkout can make it a symlink to ``/dev/zero`` (endless data)
+    or a FIFO (blocks forever), so it is opened without following symlinks
+    and without blocking, and its type is checked on the open descriptor.
+    """
+    path = os.path.join(layout.common_dir, "packed-refs")
+    if not _plain_path(layout, path):
+        return b""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError:
+        return b""
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_size > _PACKED_REFS_MAX_BYTES:
+            return b""
+        return os.pread(fd, _PACKED_REFS_MAX_BYTES, 0)
+    except OSError:
+        return b""
+    finally:
+        os.close(fd)
 
 
 def _known_refs(layout: RepoLayout, sources: list[_Source]) -> frozenset[str]:
     known = {s.ref for s in sources if s.ref.startswith("refs/")}
-    known.update(name for _p, name, _i in _scan_files(os.path.join(layout.common_dir, "refs"), "refs/"))
-    try:
-        with open(os.path.join(layout.common_dir, "packed-refs"), "rb") as handle:
-            for line in handle:
-                parts = line.split()
-                if len(parts) == 2 and not line.startswith((b"#", b"^")):
-                    known.add(parts[1].decode(errors="replace"))
-    except OSError:
-        pass
+    known.update(
+        name for _p, name, _i in _scan_files(layout, os.path.join(layout.common_dir, "refs"), "refs/")
+    )
+    for line in _read_packed_refs(layout).splitlines():
+        parts = line.split()
+        if len(parts) == 2 and not line.startswith((b"#", b"^")):
+            known.add(parts[1].decode(errors="replace"))
     return frozenset(known)
 
 
@@ -225,7 +311,12 @@ def _rows_for_lines(source: _Source, lines: list[bytes], start_offset: int, shor
     return rows
 
 
-def _ingest_reflogs(store: IndexStore, layout: RepoLayout, report: SyncReport) -> None:
+def _ingest_reflogs(
+    store: IndexStore,
+    layout: RepoLayout,
+    report: SyncReport,
+    read_cap: int = DEFAULT_MAX_READ_BYTES,
+) -> None:
     sources = _reflog_sources(layout)
     stored = store.sources()
     current_keys = {s.key for s in sources}
@@ -241,14 +332,16 @@ def _ingest_reflogs(store: IndexStore, layout: RepoLayout, report: SyncReport) -
         ):
             continue
         try:
-            lines, state, rewritten = read_appended(Path(source.path), prev, key=source.key)
+            lines, state, rewritten = read_appended(
+                Path(source.path), prev, key=source.key, max_bytes=read_cap
+            )
         except OSError:
             continue
         rows: list[EventRow] = []
         if lines:
             if known is None:
                 known = _known_refs(layout, sources)
-            start = 0 if (prev is None or rewritten) else prev.offset
+            start = state.offset - sum(len(line) for line in lines)
             rows = _rows_for_lines(source, lines, start, shorten_ref(source.ref, known))
         if store.commit_source(prev, state, rows, replace=prev is None or rewritten):
             report.reflog_lines += len(lines)
@@ -266,7 +359,9 @@ def _refs_fingerprint(layout: RepoLayout) -> str:
             entries.append((path, os.lstat(path)))
         except OSError:
             entries.append((path, None))
-    entries += [(path, info) for path, _name, info in _scan_files(os.path.join(common, "refs"))]
+    entries += [
+        (path, info) for path, _name, info in _scan_files(layout, os.path.join(common, "refs"))
+    ]
     digest = hashlib.sha256()
     for path, info in sorted(entries, key=lambda item: item[0]):
         if info is None:
@@ -279,9 +374,19 @@ def _refs_fingerprint(layout: RepoLayout) -> str:
 # --- git-backed parts ---------------------------------------------------------
 
 
+class SyncError(Exception):
+    """A step of the sync could not complete; the index must not be advanced.
+
+    Not an ``OSError``: the file walks catch those and carry on."""
+
+
 async def _git(layout: RepoLayout, *args: str) -> bytes:
+    """Run git for the index. A failure or timeout raises instead of reading
+    as "no output", which would delete every indexed commit and branch."""
     result = await run_git(layout.worktree, list(args), max_output=_GIT_OUTPUT_BYTES)
-    return result.stdout if result.returncode == 0 else b""
+    if result.returncode != 0:
+        raise SyncError(f"git {args[0]} failed (exit {result.returncode})")
+    return result.stdout
 
 
 def _commit_rows(events: list[dict], base: int) -> list[EventRow]:
@@ -331,11 +436,17 @@ async def _sync_branches(store: IndexStore, layout: RepoLayout) -> None:
     await asyncio.to_thread(store.replace_type, "branch", rows)
 
 
-async def sync(store: IndexStore, layout: RepoLayout, *, max_events: int = 200_000) -> SyncReport:
+async def sync(
+    store: IndexStore,
+    layout: RepoLayout,
+    *,
+    max_events: int = 200_000,
+    read_cap: int = DEFAULT_MAX_READ_BYTES,
+) -> SyncReport:
     """Ingest whatever changed since the last sync. Callers serialize per repo."""
     report = SyncReport()
     report.cold = await asyncio.to_thread(store.get_meta, _REFS_META_KEY) is None
-    await asyncio.to_thread(_ingest_reflogs, store, layout, report)
+    await asyncio.to_thread(_ingest_reflogs, store, layout, report, read_cap)
     fingerprint = await asyncio.to_thread(_refs_fingerprint, layout)
     if fingerprint != await asyncio.to_thread(store.get_meta, _REFS_META_KEY):
         report.refs_changed = True

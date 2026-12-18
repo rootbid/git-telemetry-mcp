@@ -18,7 +18,8 @@ from collections import OrderedDict
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from git_telemetry_mcp.index.provider import IndexedTemporalProvider
+from git_telemetry_mcp.index.provider import IndexedTemporalProvider, is_corruption
+from git_telemetry_mcp.index.reflog_files import DEFAULT_MAX_READ_BYTES
 from git_telemetry_mcp.index.store import IndexStore
 from git_telemetry_mcp.index.sync import (
     RepoLayout,
@@ -99,6 +100,22 @@ def _drop(entry: _Entry) -> None:
         entry.watcher.close_nowait()
 
 
+def _discard(entry: _Entry) -> None:
+    """Forget a damaged index and delete its files so the next call rebuilds.
+
+    The store is left for GC to close: a request may still be reading it.
+    """
+    key = os.path.realpath(entry.layout.git_dir)
+    if _ENTRIES.get(key) is entry:
+        del _ENTRIES[key]
+    _drop(entry)
+    path = entry.store.path
+    if path is not None:
+        for suffix in ("", "-wal", "-shm", "-journal"):
+            with contextlib.suppress(OSError):
+                os.unlink(f"{path}{suffix}")
+
+
 def _env_flag(name: str, default: bool = True) -> bool:
     value = os.getenv(name)
     if value is None or not value.strip():
@@ -167,14 +184,21 @@ async def _entry_for(layout: RepoLayout) -> _Entry:
         entry = None
     if entry is None:
         store = await asyncio.to_thread(_open_store, layout)
-        entry = _Entry(layout=layout, store=store, file_id=_file_id(store))
-        _ENTRIES[key] = entry
-        _start_watcher(entry)
-        limit = _env_int("GIT_TELEMETRY_INDEX_MAX_REPOS", _DEFAULT_MAX_REPOS)
-        while len(_ENTRIES) > limit:
-            _drop(_ENTRIES.popitem(last=False)[1])
-    else:
-        _ENTRIES.move_to_end(key)
+        # Another request may have registered this repository while we
+        # awaited; keep theirs so only one store and one watcher exist.
+        existing = _ENTRIES.get(key)
+        if existing is not None:
+            with contextlib.suppress(sqlite3.Error):
+                store.close()
+            entry = existing
+        else:
+            entry = _Entry(layout=layout, store=store, file_id=_file_id(store))
+            _ENTRIES[key] = entry
+            _start_watcher(entry)
+            limit = _env_int("GIT_TELEMETRY_INDEX_MAX_REPOS", _DEFAULT_MAX_REPOS)
+            while len(_ENTRIES) > limit:
+                _drop(_ENTRIES.popitem(last=False)[1])
+    _ENTRIES.move_to_end(key)
     return entry
 
 
@@ -208,12 +232,17 @@ async def provider_for(repo_path: str) -> TemporalProvider:
             entry.store,
             "cold" if report.cold else "warm",
             head_source=head_source_key(layout),
+            on_corrupt=lambda: _discard(entry),
         )
     except Exception as exc:  # noqa: BLE001 - the cache must never fail a request
         key = str(layout.git_dir) if layout else os.fspath(repo_path)
-        failed = _ENTRIES.pop(os.path.realpath(key), None)
+        failed = _ENTRIES.get(os.path.realpath(key))
         if failed is not None:
-            _drop(failed)
+            if is_corruption(exc):
+                _discard(failed)  # a damaged file is deleted, never kept
+            else:
+                _ENTRIES.pop(os.path.realpath(key), None)
+                _drop(failed)
         _warn_once(key, f"falling back to git ({type(exc).__name__}: {exc})")
         return _fallback(repo_path, "unavailable")
 
@@ -224,15 +253,21 @@ async def _sync_entry(entry: _Entry) -> SyncReport:
     if watcher is not None and watcher.clean():
         report = SyncReport()
     else:
+        # Snapshot before reading the repository: a change that lands during
+        # the sync then differs from the snapshot and keeps the entry dirty.
         generation = watcher.generation() if watcher is not None else 0
+        sentinel = watcher.sentinel() if watcher is not None else ()
         ready = watcher is not None and watcher.ready
         report = await sync(
             entry.store,
             entry.layout,
             max_events=_env_int("GIT_TELEMETRY_INDEX_MAX_EVENTS", _DEFAULT_MAX_EVENTS, 1000),
+            read_cap=_env_int(
+                "GIT_TELEMETRY_INDEX_MAX_READ_BYTES", DEFAULT_MAX_READ_BYTES, 4096
+            ),
         )
         if watcher is not None and ready:
-            watcher.mark_synced(generation)
+            watcher.mark_synced(generation, sentinel)
     entry.last_report = report
     return report
 

@@ -150,7 +150,10 @@ def _sync(path: Path, max_bytes: int) -> _Entry:
             or info.st_size < entry.offset
             or entry.head_hash != _prefix_hash(fd, entry.offset)
         )
-        if entry is None or rewritten:
+        # More unread bytes than the budget (a huge append): re-seed from the
+        # tail like a first read, so the byte budget bounds every call.
+        oversized = entry is not None and info.st_size - entry.offset > max_bytes
+        if entry is None or rewritten or oversized:
             store = IndexStore.open(None, git_dir="shell-history", scrub_fingerprint=fingerprint)
             entry = _Entry(kind=kind, fingerprint=fingerprint, store=store)
             start = max(0, info.st_size - max_bytes)
@@ -167,7 +170,7 @@ def _sync(path: Path, max_bytes: int) -> _Entry:
         text = data[:end].decode(errors="replace")
         rows = _parse(entry, text)
         entry.store.upsert_events(rows)
-        entry.store.trim(_MAX_ROWS)
+        entry.store.trim(_MAX_ROWS, types=("shell",))
         entry.offset = start + end
         entry.inode, entry.size, entry.mtime_ns = info.st_ino, info.st_size, info.st_mtime_ns
         entry.head_hash = _prefix_hash(fd, entry.offset)

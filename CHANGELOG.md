@@ -43,6 +43,42 @@ identifier so the history remains auditable against Git.
 
 ### Fixes
 
+- The index no longer serves wrong data after a git failure: a timeout or
+  error during sync used to read as "no commits", deleting every indexed
+  commit and branch and reporting `warm`. Sync now fails, the request falls
+  back to git, and the index is left as it was.
+- A repository whose `.git/logs`, `logs/refs` or `worktrees` is a symlink is
+  no longer followed. The index read reflogs from the link target, which
+  could be another repository outside `GIT_TELEMETRY_ALLOWED_ROOTS`.
+- Hostile repository files can no longer exhaust memory or hang a request:
+  `packed-refs` is read only as a plain, bounded file (a symlink to
+  `/dev/zero` grew memory without limit, a FIFO blocked forever), reflogs are
+  read at most `GIT_TELEMETRY_INDEX_MAX_READ_BYTES` (16 MiB) at a time keeping
+  the newest lines, and a repository with more than 10,000 reflog files falls
+  back to git.
+- Shell-history appends larger than `GIT_TELEMETRY_MAX_HISTORY_BYTES` are
+  read from the tail instead of in full.
+- The index file stores no raw ref names or absolute paths: reflog sources
+  are keyed by a digest and the git directory is stored as a hash. A branch
+  named after a token was previously written to the file unredacted.
+- A damaged index file (a corrupt page, not just a garbage file) is deleted
+  and rebuilt, and a read that hits one is answered from git. It used to
+  raise `DatabaseError` from the tool or keep the broken file forever.
+- Parallel first requests for one repository start one watcher and open one
+  store. They used to leak the extras.
+- In-place rewrites of a reflog that regrow past the old offset are detected
+  by hashing the last 4 KiB of the ingested bytes as well as the first.
+- Trimming at `GIT_TELEMETRY_INDEX_MAX_EVENTS` only drops reflog and stash
+  rows. It used to drop commits too, which made every later ref change
+  reload all commits and left old windows empty. A window that reaches into
+  trimmed history now reports `_meta.truncated: true`.
+- The watcher restarts its recursive watch when `logs/`, `refs/` or
+  `worktrees/` appears, so changes in a worktree added after the server
+  started are seen. It also checks a few sentinel files, so a query made a
+  moment after a commit, before the watch event is delivered, is fresh. It
+  does not watch a ref tree with more than
+  `GIT_TELEMETRY_WATCH_MAX_DIRS` (2,000) directories, to leave inotify
+  watches for the user's other tools.
 - `dev_activity` reads the newest end of a shell history larger than
   `GIT_TELEMETRY_MAX_HISTORY_BYTES`. It read the first bytes, the oldest
   commands, so once a history grew past 1 MiB recent windows came back empty.

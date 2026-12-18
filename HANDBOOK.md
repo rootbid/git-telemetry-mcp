@@ -60,6 +60,7 @@ git_telemetry_mcp/
 - **What is stored:** reflog, commit, stash and branch events, each scrubbed with the same secret and path patterns as the serializer gate before it is written. Nothing unscrubbed is kept on disk. Every response still passes the serializer gate.
 - **Where:** `${XDG_CACHE_HOME:-~/.cache}/git-telemetry-mcp/index/<hash>.sqlite3`, one file per git directory, in a `0700` directory with `0600` files. Nothing is written into the repository.
 - **How it stays current:** before each query, appended reflog lines are read directly from `.git/logs/` (no subprocess). Commits and branches are re-read only when refs change, and only commits the index has not seen are fetched. Rewritten reflogs (`git reflog expire`, `gc`, deleted branches) are re-ingested.
+- **Untrusted repositories:** symlinked `logs/`, `logs/refs` and `worktrees/` directories and symlinked or non-regular reflog and `packed-refs` files are ignored, reads are size-bounded, and the index file holds only digests of ref names and of the git directory path. A damaged index file is deleted and rebuilt.
 - **Never authoritative:** the index is a cache. Deleting it, or a corrupt file, a schema upgrade or a change to `GIT_TELEMETRY_EXCLUDE_PATTERNS`, rebuilds it on the next call with identical results. Any failure falls back to running `git` directly. Reftable repositories always use the fallback.
 - **`data._meta`** on these tools reports `index` (`warm`, `cold`, `unavailable` or `disabled`) and `truncated` (`true` when more than 10,000 events matched and only the newest were returned).
 - **Watchers:** while the server runs, `watchfiles` watches each open repository's `logs/`, `refs/`, `packed-refs` and `HEAD` files. A change triggers a background sync, so the next query is already warm. If a watcher is not yet registered, fails, or inotify drops events, queries fall back to the stat check, so correctness never depends on it.
@@ -72,6 +73,8 @@ git_telemetry_mcp/
 | `GIT_TELEMETRY_INDEX_DIR` | `${XDG_CACHE_HOME:-~/.cache}/git-telemetry-mcp/index` | Where index files live. If it cannot be used, the index is kept in memory. |
 | `GIT_TELEMETRY_INDEX_MAX_EVENTS` | `200000` | Events kept per repository; the oldest are dropped first. |
 | `GIT_TELEMETRY_INDEX_MAX_REPOS` | `8` | Repositories kept open at once (least recently used are released). |
+| `GIT_TELEMETRY_INDEX_MAX_READ_BYTES` | `16777216` | Most bytes read from one reflog file per sync; a larger file keeps only its newest lines. |
+| `GIT_TELEMETRY_WATCH_MAX_DIRS` | `2000` | Repositories whose `refs/`, `logs/` and `worktrees/` hold more directories than this get no watcher (queries still work, via the stat check). |
 | `GIT_TELEMETRY_WATCH` | `1` | Set to `0` to disable file watchers. While the server runs, a watcher per open repository lets idle queries skip even the stat check; results are the same either way. |
 
 ---
